@@ -2,7 +2,7 @@
 
 清桌是一款 Windows 桌面助手。常用应用放在底部 Dock，其余图标收进抽屉。需要看 AI 任务进度时，点一下屏幕上方的灵动岛。
 
-**[下载 Windows x64 便携版](https://github.com/laiyuanauto/QingDesk/releases/latest)** · [查看所有版本](https://github.com/laiyuanauto/QingDesk/releases)
+**[下载 Windows x64 便携版](https://github.com/laiyuanauto/QingDesk/releases/latest)** · [查看所有版本](https://github.com/laiyuanauto/QingDesk/releases) · [MIT 许可证](LICENSE)
 
 <p align="center">
   <img src="docs/images/island-compact.png" width="370" alt="灵动岛收起时显示周额度与运行中的任务数量">
@@ -60,3 +60,7 @@ dotnet publish src\QingDesk\QingDesk.csproj -c Release -r win-x64 --self-contain
   -p:EnableCompressionInSingleFile=true -p:DebugType=None -p:DebugSymbols=false `
   -o .\publish\QingDesk-win-x64
 ```
+
+## 许可证
+
+清桌采用 [MIT 许可证](LICENSE)，允许使用、修改、分发和商用。复制或分发本软件或其重要部分时，请保留版权声明和许可声明。第三方依赖遵循各自的许可证。
