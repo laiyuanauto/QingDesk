@@ -17,6 +17,7 @@ TestResults/
 /publish/
 /reviews/
 /artifacts/
+/rust/target/
 *.zip
 *.exe
 
