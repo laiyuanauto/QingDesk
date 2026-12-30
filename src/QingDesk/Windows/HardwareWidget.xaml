@@ -1,0 +1,94 @@
+<local:WidgetWindowBase x:Class="QingDesk.Windows.HardwareWidget"
+                        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        xmlns:local="clr-namespace:QingDesk.Windows"
+                        Width="312" Height="184" Title="系统监控" Foreground="White"
+                        TextOptions.TextRenderingMode="Grayscale">
+    <local:WidgetWindowBase.Resources>
+        <SolidColorBrush x:Key="PulseBlue" Color="#4EB6FF"/>
+        <Style x:Key="MetricName" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+        <Style x:Key="MetricValue" TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="{StaticResource MacDisplayFont}"/>
+            <Setter Property="FontSize" Value="26"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Typography.NumeralAlignment" Value="Tabular"/>
+        </Style>
+    </local:WidgetWindowBase.Resources>
+    <Grid Background="Transparent">
+        <Grid Margin="19,14,19,12">
+            <Grid.Effect>
+                <DropShadowEffect Color="#061223" BlurRadius="3" ShadowDepth="0.8" Direction="270" Opacity="0.96"/>
+            </Grid.Effect>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="86"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="22"/>
+                <RowDefinition Height="8"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Path Data="M1,9 H5 L8,2 L12,15 L15,6 L17,9 H20" Stroke="{StaticResource PulseBlue}"
+                      StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                      StrokeThickness="1.9" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                <TextBlock Text="系统监控" FontSize="13.5" FontWeight="SemiBold"/>
+            </StackPanel>
+            <StackPanel x:Name="Temperature" Grid.Column="1" Orientation="Horizontal"
+                        HorizontalAlignment="Right" VerticalAlignment="Center" Background="Transparent">
+                <Path Data="M3,9 V3 A2,2 0 0 1 7,3 V9 A4,4 0 1 1 3,9 Z M5,7 V12"
+                      Stroke="#FFB34F" StrokeThickness="1.5" StrokeEndLineCap="Round"
+                      VerticalAlignment="Center" Margin="0,0,6,0"/>
+                <TextBlock x:Name="SensorName" Text="温度" Style="{StaticResource MetricName}" VerticalAlignment="Center"/>
+                <TextBlock x:Name="TemperatureText" Text="检测中" VerticalAlignment="Center" Margin="6,0,0,0"
+                           FontSize="13" FontWeight="SemiBold"/>
+            </StackPanel>
+
+            <StackPanel Grid.Row="2" VerticalAlignment="Center">
+                <TextBlock Text="CPU" Style="{StaticResource MetricName}"/>
+                <TextBlock x:Name="CpuText" Text="—" Style="{StaticResource MetricValue}" AutomationProperties.Name="CPU 使用率"/>
+            </StackPanel>
+            <Canvas x:Name="CpuChart" Grid.Row="2" Grid.Column="1" Width="186" Height="46"
+                    VerticalAlignment="Center" Background="Transparent" ToolTip="CPU 使用率走势 · 最近 30 次采样">
+                <Path Data="M0,3 H186 M0,23 H186 M0,43 H186" Stroke="#56FFFFFF"
+                      StrokeDashArray="2 3" StrokeThickness="1"/>
+                <Polygon x:Name="CpuArea">
+                    <Polygon.Fill>
+                        <LinearGradientBrush MappingMode="Absolute" StartPoint="0,3" EndPoint="0,43">
+                            <GradientStop Color="#B153BDFF" Offset="0"/>
+                            <GradientStop Color="#232BAAFF" Offset="1"/>
+                        </LinearGradientBrush>
+                    </Polygon.Fill>
+                </Polygon>
+                <Polyline x:Name="CpuLine" Stroke="{StaticResource PulseBlue}" StrokeThickness="2"
+                          StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                <Ellipse x:Name="CpuMarker" Width="6" Height="6" Canvas.Left="180" Fill="{StaticResource PulseBlue}"
+                         Visibility="Collapsed"/>
+            </Canvas>
+
+            <StackPanel Grid.Row="3" VerticalAlignment="Center">
+                <TextBlock Text="内存" Style="{StaticResource MetricName}"/>
+                <TextBlock x:Name="MemoryText" Text="—" Style="{StaticResource MetricValue}" AutomationProperties.Name="物理内存使用率"/>
+            </StackPanel>
+            <StackPanel Grid.Row="3" Grid.Column="1" VerticalAlignment="Center" ToolTip="已用物理内存 / 总物理内存">
+                <TextBlock x:Name="MemorySize" FontSize="13" TextAlignment="Right" FontWeight="Medium"
+                           Typography.NumeralAlignment="Tabular" Margin="0,0,0,9"/>
+                <Border x:Name="MemoryTrack" CornerRadius="4" Background="#4AFFFFFF" Height="8" Width="186">
+                    <Border x:Name="MemoryFill" CornerRadius="4" HorizontalAlignment="Left" Width="0">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                <GradientStop Color="#26CFB5" Offset="0"/>
+                                <GradientStop Color="#60E7A9" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                    </Border>
+                </Border>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</local:WidgetWindowBase>

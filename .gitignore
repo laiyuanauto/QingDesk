@@ -1,0 +1,39 @@
+# .NET and IDE output
+[Bb]in/
+[Oo]bj/
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.rsuser
+*_wpftmp*
+TestResults/
+*.pdb
+*.binlog
+*.dmp
+
+# Local packages and review material
+/publish/
+/reviews/
+/artifacts/
+*.zip
+*.exe
+
+# Local profiles, activity and credentials
+config.json
+settings.json
+*.db
+*.db-*
+*.sqlite*
+*.jsonl
+*.log
+*.bak
+*.corrupt*
+.env
+.env.*
+*.pfx
+*.pem
+*.key
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\GestureFlow\GestureFlow.csproj" />
+  </ItemGroup>
+
+  <Target Name="RunGestureFlowChecks" AfterTargets="VSTest">
+    <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Build" Condition="'$(VSTestNoBuild)' != 'true'" />
+    <Exec Condition="'$(GestureFlowListenerSelfTest)' != 'true'" Command="dotnet &quot;$(TargetPath)&quot;" />
+    <Exec Condition="'$(GestureFlowListenerSelfTest)' == 'true'" Command="dotnet &quot;$(TargetPath)&quot; --listener-self-test" />
+  </Target>
+</Project>
