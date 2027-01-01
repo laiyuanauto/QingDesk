@@ -33,16 +33,30 @@ use windows::{
 };
 
 const CLASS: PCWSTR = w!("QingDeskRustBar");
-const DOCK: PCWSTR = w!("清桌 Rust · Dock");
-const STATUS: PCWSTR = w!("清桌 Rust · 顶栏");
+const DOCK: PCWSTR = w!("清桌 · Dock");
+const STATUS: PCWSTR = w!("清桌 · 顶栏");
 
 fn warn(message: &str) {
     unsafe {
         MessageBoxW(
             None,
             &HSTRING::from(message),
-            w!("清桌 Rust"),
+            w!("清桌"),
             MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
+unsafe fn raise_existing(hwnd: HWND) {
+    if IsWindowVisible(hwnd).as_bool() {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
         );
     }
 }
@@ -54,19 +68,9 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if let Ok(existing) = FindWindowW(CLASS, DOCK) {
-            for hwnd in [Some(existing), FindWindowW(CLASS, STATUS).ok()]
-                .into_iter()
-                .flatten()
-            {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOP),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW,
-                );
+            raise_existing(existing);
+            if let Ok(top) = FindWindowW(CLASS, STATUS) {
+                raise_existing(top);
             }
             return;
         }
@@ -86,6 +90,8 @@ fn main() {
 #[derive(Default)]
 struct Pending {
     failed: bool,
+    resume: bool,
+    display: bool,
     restore: bool,
     capture: bool,
     menu: bool,
@@ -113,8 +119,39 @@ fn pending_message() -> Option<(u32, usize)> {
         None
     })
 }
+
+unsafe fn drain_capture_hotkeys(dock: HWND) {
+    let mut msg = MSG::default();
+    while PeekMessageW(&mut msg, Some(dock), WM_HOTKEY, WM_HOTKEY, PM_REMOVE).as_bool() {
+        // WM_QUIT bypasses the hotkey filter, even when a window is specified.
+        if msg.message == WM_QUIT {
+            PostQuitMessage(msg.wParam.0 as i32);
+            break;
+        }
+        if msg.wParam.0 == 2 {
+            PENDING.with_borrow_mut(|p| p.restore = true);
+        }
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_POWERBROADCAST
+            if matches!(
+                w.0 as u32,
+                PBT_APMRESUMEAUTOMATIC
+                    | PBT_APMRESUMESUSPEND
+                    | PBT_APMRESUMECRITICAL
+                    | PBT_APMRESUMESTANDBY
+            ) =>
+        {
+            PENDING.with_borrow_mut(|p| p.resume = true);
+            LRESULT(1)
+        }
+        WM_DISPLAYCHANGE => {
+            PENDING.with_borrow_mut(|p| p.display = true);
+            DefWindowProcW(hwnd, msg, w, l)
+        }
         WM_DROPFILES => {
             let paths = drop_paths(w);
             PENDING.with_borrow_mut(|p| {
@@ -351,10 +388,8 @@ fn menu(
     restore: bool,
 ) -> Option<Action> {
     let Some(d) = desk.as_mut() else {
-        return match choose(
-            owner,
-            ["桌面抽屉", "区域截图", "运行中的窗口", "退出 Rust 预览"],
-        ) {
+        return match choose(owner, ["桌面抽屉", "区域截图", "运行中的窗口", "退出预览"])
+        {
             Some(0) => Some(Action::Desktop),
             Some(1) => Some(Action::Capture),
             Some(2) => Some(Action::ShowTasks),
@@ -444,6 +479,7 @@ fn menu(
             if let Some(p) = panels {
                 p.refresh()
             }
+            return Some(Action::Refresh);
         }
         Some(15) => {
             if let Err(e) = d.set_startup(!d.startup()) {
@@ -476,6 +512,34 @@ unsafe fn drop_paths(w: WPARAM) -> Vec<String> {
     paths
 }
 
+#[derive(Default)]
+struct Hotkey {
+    registered: bool,
+    retry_at: Option<Instant>,
+}
+
+impl Hotkey {
+    unsafe fn sync(
+        &mut self,
+        dock: HWND,
+        id: i32,
+        enabled: bool,
+        modifiers: HOT_KEY_MODIFIERS,
+        key: u32,
+    ) -> bool {
+        if !enabled {
+            if self.registered {
+                let _ = UnregisterHotKey(Some(dock), id);
+            }
+            *self = Self::default();
+        } else if !self.registered && self.retry_at.is_none_or(|at| Instant::now() >= at) {
+            self.registered = RegisterHotKey(Some(dock), id, modifiers | MOD_NOREPEAT, key).is_ok();
+            self.retry_at = Some(Instant::now() + Duration::from_secs(10));
+        }
+        self.registered
+    }
+}
+
 unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
     let mut s = Settings::load(preview);
     if !preview {
@@ -499,16 +563,8 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
             }
         }
     }
-    let mut hotkey =
-        !preview && RegisterHotKey(Some(dock), 1, MOD_NOREPEAT | MOD_ALT, 0x41).is_ok();
-    let emergency = !preview
-        && RegisterHotKey(
-            Some(dock),
-            2,
-            MOD_NOREPEAT | MOD_CONTROL | MOD_ALT | MOD_SHIFT,
-            0x54,
-        )
-        .is_ok();
+    let mut capture_key = Hotkey::default();
+    let mut restore_key = Hotkey::default();
     if let Some(d) = &mut desk {
         if let Err(error) = d
             .set_taskbar(s.flag("ReplaceTaskbar"))
@@ -523,7 +579,9 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
     let mut pins = apps::pins(&s.data);
     let mut panel = Dock::default();
     let mut groups = Vec::new();
-    let mut tracker = tasks::Snapshot::default();
+    let mut tracker = tasks::Tracker::new(dock)?;
+    let mut tasks_dirty = false;
+    let mut last_resume: Option<Instant> = None;
     let mut layout = None;
     let mut status = None;
     let (mut h_top, mut h_dock) = (Hits::default(), Hits::default());
@@ -531,10 +589,33 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
     let mut msg = MSG::default();
     let mut raise_until = None;
     let mut last_layers = None;
-    let mut last_attempt = Instant::now();
     let mut render_failures = 0u32;
     let mut wheel = (None, 0i32);
     loop {
+        let (resume, display) = PENDING.with_borrow_mut(|p| {
+            (
+                std::mem::take(&mut p.resume),
+                std::mem::take(&mut p.display),
+            )
+        });
+        let resume =
+            resume && last_resume.is_none_or(|last| last.elapsed() >= Duration::from_secs(2));
+        if resume {
+            last_resume = Some(Instant::now());
+            if let Some(p) = &mut panels {
+                p.resume();
+            }
+            if let Some(g) = &mut gestures {
+                g.resume();
+            }
+        }
+        if resume || display {
+            layout = None;
+            raise_until = None;
+            panel.clear_hover();
+            tracker.resume();
+        }
+        tasks_dirty |= tracker.poll(&mut groups);
         let pending = PENDING.with_borrow_mut(|p| std::mem::take(&mut p.drops));
         if !preview && !pending.is_empty() && s.add(pending) {
             pins = apps::pins(&s.data);
@@ -546,12 +627,10 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
         if let Some(g) = &mut gestures {
             g.tick();
         }
-        if !preview && !hotkey && last_attempt.elapsed() > Duration::from_secs(10) {
-            hotkey = RegisterHotKey(Some(dock), 1, MOD_NOREPEAT | MOD_ALT, 0x41).is_ok();
-            last_attempt = Instant::now()
-        }
         let next = screen(dock, preview);
         let replace = !preview && s.flag("ReplaceTaskbar");
+        let hotkey = capture_key.sync(dock, 1, !preview, MOD_ALT, 0x41);
+        let emergency = restore_key.sync(dock, 2, replace, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 0x54);
         let peek = desk.as_ref().is_some_and(|d| d.peeking());
         let scale = next.dpi as f32 / 96.;
         let px = |x: i32| (x as f32 * scale).round() as i32;
@@ -587,9 +666,10 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
                 )?;
                 status = Some(next_status);
             }
-            let snapshot = tracker.snapshot(&groups);
-            if changed || dirty || groups != snapshot {
-                groups = snapshot;
+            if changed || dirty || tasks_dirty {
+                if tasks_dirty {
+                    panel.clear_hover();
+                }
                 h_dock = panel.draw(
                     dock,
                     (next.work.left, next.work.right, end),
@@ -597,6 +677,7 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
                     &pins,
                     &groups,
                 )?;
+                tasks_dirty = false;
             }
             if let (Some(p), Some(d)) = (&mut panels, &desk) {
                 p.tick(&next, &mut s, d, changed || dirty)?;
@@ -675,6 +756,9 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
                         Err("消息循环异常退出".into())
                     };
                 }
+                if tracker.shell_event(&msg) {
+                    continue;
+                }
                 if let Some(p) = &mut panels {
                     if p.owns(msg.hwnd)
                         && matches!(
@@ -697,6 +781,10 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
                         && (msg.message == WM_MOUSEMOVE
                             || (msg.message == WM_TIMER && msg.wParam.0 == 2))
                     {
+                        if msg.message == WM_TIMER && tracker.poll(&mut groups) {
+                            tasks_dirty = true;
+                            break None;
+                        }
                         if IsWindowVisible(dock).as_bool() && panel.hover(dock, &h_dock, scale) {
                             let screen = layout.as_ref().unwrap();
                             if let Ok(hits) = panel.draw(
@@ -870,15 +958,7 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
                 if let Err(err) = capture::capture() {
                     warn(&err)
                 }
-                let mut pending = MSG::default();
-                while PeekMessageW(&mut pending, Some(dock), WM_HOTKEY, WM_HOTKEY, PM_REMOVE)
-                    .as_bool()
-                {
-                    if pending.wParam.0 == 2 {
-                        let _ = PostMessageW(Some(dock), WM_HOTKEY, WPARAM(2), LPARAM(0));
-                        break;
-                    }
-                }
+                drain_capture_hotkeys(dock);
             }
             Some(cmd @ (Action::Win(_) | Action::Quick)) => {
                 let vk = if let Action::Win(key) = cmd {
@@ -913,7 +993,13 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
             Some(Action::Quit) => return Ok(()),
             _ => {}
         }
-        if dirty {
+        // Avoid resolving every shortcut again after an unrelated menu or window action.
+        if dirty
+            && matches!(
+                action,
+                Some(Action::Desktop | Action::Edit(_) | Action::Settings | Action::Refresh)
+            )
+        {
             let updated = apps::pins(&s.data);
             if updated != pins {
                 pins = updated;
@@ -926,6 +1012,106 @@ unsafe fn running(dock: HWND, top: HWND, preview: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe fn private_window() -> HWND {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            None,
+            WS_POPUP,
+            -32000,
+            -32000,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn second_launch_preserves_hidden_and_visible_bars() {
+        unsafe {
+            let hwnd = private_window();
+            raise_existing(hwnd);
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            raise_existing(hwnd);
+            assert!(IsWindowVisible(hwnd).as_bool());
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn resume_broadcasts_coalesce_across_both_bar_windows() {
+        unsafe {
+            for event in [PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND] {
+                assert_eq!(
+                    proc(
+                        HWND::default(),
+                        WM_POWERBROADCAST,
+                        WPARAM(event as usize),
+                        LPARAM(0)
+                    ),
+                    LRESULT(1)
+                );
+            }
+        }
+        PENDING.with_borrow_mut(|p| {
+            assert!(std::mem::take(&mut p.resume));
+            assert!(!p.resume);
+        });
+    }
+
+    #[test]
+    fn capture_cleanup_preserves_quit_and_coalesces_restore() {
+        unsafe {
+            let hwnd = private_window();
+            for id in [1, 2, 1, 2] {
+                PostMessageW(Some(hwnd), WM_HOTKEY, WPARAM(id), LPARAM(0)).unwrap();
+            }
+            drain_capture_hotkeys(hwnd);
+            assert_eq!(pending_message(), Some((WM_HOTKEY, 2)));
+            assert_eq!(pending_message(), None);
+            for code in [0, 2] {
+                PostQuitMessage(code);
+                drain_capture_hotkeys(hwnd);
+                let mut msg = MSG::default();
+                assert!(PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool());
+                assert_eq!((msg.message, msg.wParam.0), (WM_QUIT, code as usize));
+                assert_eq!(pending_message(), None);
+            }
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn restore_key_retries_conflicts_and_releases_when_disabled() {
+        unsafe {
+            let hwnd = private_window();
+            let mods = MOD_CONTROL | MOD_SHIFT | MOD_ALT;
+            // Use a free test combination and never send a keystroke.
+            let key = (VK_F20.0..=VK_F24.0)
+                .map(u32::from)
+                .find(|&key| RegisterHotKey(Some(hwnd), 3, mods, key).is_ok())
+                .unwrap();
+            let mut shortcut = Hotkey::default();
+            assert!(!shortcut.sync(hwnd, 2, true, mods, key));
+            UnregisterHotKey(Some(hwnd), 3).unwrap();
+            assert!(!shortcut.sync(hwnd, 2, true, mods, key));
+            shortcut.retry_at = Some(Instant::now());
+            assert!(shortcut.sync(hwnd, 2, true, mods, key));
+            assert!(!shortcut.sync(hwnd, 2, false, mods, key));
+            RegisterHotKey(Some(hwnd), 3, mods, key).unwrap();
+            UnregisterHotKey(Some(hwnd), 3).unwrap();
+            assert!(shortcut.sync(hwnd, 2, true, mods, key));
+            assert!(!shortcut.sync(hwnd, 2, false, mods, key));
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
     #[test]
     fn nested_modal_loop_does_not_lose_restore_or_duplicate_capture() {
         unsafe {

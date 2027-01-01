@@ -3,7 +3,7 @@ use chrono::{Days, Utc};
 use serde_json::Value;
 use std::{
     cmp::Reverse,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     os::windows::fs::MetadataExt,
@@ -256,32 +256,60 @@ fn rollouts(home: &Path, now: i64) -> HashSet<PathBuf> {
     files
 }
 
-fn native(home: &Path, now: i64) -> Vec<Quota> {
-    let root = home.join("sessions");
-    let mut rows = Vec::new();
-    let mut latest = now - DAY;
-    let mut tail = Vec::with_capacity(TAIL as usize);
-    for path in rollouts(home, now) {
-        // Never follow database paths outside the local session tree, including junctions.
-        if !jsonl(&path) || within(&root, &path).is_none() {
-            continue;
+struct Snapshot {
+    stamp: (u64, u64),
+    read_at: i64,
+    rows: Vec<Quota>,
+}
+
+#[derive(Default)]
+pub(super) struct Cache(HashMap<PathBuf, Snapshot>);
+
+impl Cache {
+    fn native(&mut self, home: &Path, now: i64) -> Vec<Quota> {
+        let root = home.join("sessions");
+        let mut rows = Vec::new();
+        let mut latest = now - DAY;
+        let mut tail = Vec::new();
+        let mut previous = std::mem::take(&mut self.0);
+        for path in rollouts(home, now) {
+            // Never follow database paths outside the local session tree, including junctions.
+            if !jsonl(&path) || within(&root, &path).is_none() {
+                continue;
+            }
+            let Ok(mut file) = File::open(&path) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            let stamp = (meta.len(), meta.last_write_time());
+            let cached = previous.remove(&path).filter(|s| {
+                s.stamp == stamp
+                    && (0..60_000).contains(&(now - s.read_at))
+                    && s.rows.iter().all(|q| q.current(now))
+            });
+            // Keep only parsed limits, including negative lookups for unchanged logs.
+            let sample = if let Some(sample) = cached {
+                sample
+            } else {
+                let Some(rows) = scan(&mut file, meta.len(), &mut tail, now) else {
+                    continue;
+                };
+                Snapshot {
+                    stamp,
+                    read_at: now,
+                    rows,
+                }
+            };
+            if let Some(q) = sample.rows.first().filter(|q| q.at > latest) {
+                latest = q.at;
+                rows.clone_from(&sample.rows);
+            }
+            self.0.insert(path, sample);
         }
-        let Ok(mut file) = File::open(path) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            continue;
-        };
-        scan(
-            &mut file,
-            meta.len(),
-            &mut tail,
-            now,
-            &mut latest,
-            &mut rows,
-        );
+        rows
     }
-    rows
 }
 
 fn scan(
@@ -289,15 +317,15 @@ fn scan(
     len: u64,
     tail: &mut Vec<u8>,
     now: i64,
-    latest: &mut i64,
-    rows: &mut Vec<Quota>,
-) {
+) -> Option<Vec<Quota>> {
+    let mut latest = now - DAY;
+    let mut rows = vec![];
     let mut size = TAIL;
     loop {
         let offset = len.saturating_sub(size);
         tail.resize((len - offset) as usize, 0);
         if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(tail).is_err() {
-            return;
+            return None;
         }
         // Skip the leading fragment of a line when the scan starts mid-file.
         let lines = if offset == 0 {
@@ -309,11 +337,11 @@ fn scan(
         };
         if lines
             .rsplit(|&b| b == b'\n')
-            .any(|line| native_event(line, now, latest, rows))
+            .any(|line| native_event(line, now, &mut latest, &mut rows))
             || offset == 0
             || size >= MAX_TAIL
         {
-            return;
+            return Some(rows);
         }
         size *= 4;
     }
@@ -335,28 +363,39 @@ fn merge(mut rows: Vec<Quota>, native: Vec<Quota>, now: i64) -> Vec<Quota> {
     rows
 }
 
-pub(super) fn read(orca: Option<&Path>, codex: Option<&Path>, now: i64) -> Vec<Quota> {
-    const MAX: u64 = 2 * 1024 * 1024;
-    let rows = orca
-        .and_then(|dir| {
-            let f = File::open(dir.join("orca-usage-readings.json")).ok()?;
-            if f.metadata().ok()?.len() > MAX {
-                return None;
-            }
-            let mut bytes = vec![];
-            f.take(MAX + 1).read_to_end(&mut bytes).ok()?;
-            if bytes.len() as u64 > MAX {
-                return None;
-            }
-            let data = serde_json::from_slice(&bytes).ok()?;
-            Some(orca_rows(&data, now))
-        })
-        .unwrap_or_default();
-    merge(
-        rows,
-        codex.map(|dir| native(dir, now)).unwrap_or_default(),
-        now,
-    )
+impl Cache {
+    pub(super) fn read(
+        &mut self,
+        orca: Option<&Path>,
+        codex: Option<&Path>,
+        now: i64,
+        force: bool,
+    ) -> Vec<Quota> {
+        if force || codex.is_none() {
+            self.0.clear();
+        }
+        const MAX: u64 = 2 * 1024 * 1024;
+        let rows = orca
+            .and_then(|dir| {
+                let f = File::open(dir.join("orca-usage-readings.json")).ok()?;
+                if f.metadata().ok()?.len() > MAX {
+                    return None;
+                }
+                let mut bytes = vec![];
+                f.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+                if bytes.len() as u64 > MAX {
+                    return None;
+                }
+                let data = serde_json::from_slice(&bytes).ok()?;
+                Some(orca_rows(&data, now))
+            })
+            .unwrap_or_default();
+        merge(
+            rows,
+            codex.map(|dir| self.native(dir, now)).unwrap_or_default(),
+            now,
+        )
+    }
 }
 
 pub(super) fn display(rows: &[Quota], now: i64) -> (Vec<String>, Vec<String>) {
@@ -391,6 +430,44 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn only_changed_rollouts_are_rescanned_until_forced_or_expired() {
+        let home = std::env::temp_dir().join(format!("qingdesk-usage-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join("sessions/2030/01/01");
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("one.jsonl");
+        let empty = dir.join("two.jsonl");
+        let now = iso_ms("2030-01-01T00:00:00Z");
+        let event = json!({"type":"event_msg","timestamp":"2030-01-01T00:00:00Z","payload":{
+            "type":"token_count","rate_limits":{"limit_id":"codex","primary":{
+                "window_minutes":10080,"used_percent":25,"resets_at":now/1000+30
+            }}
+        }});
+        fs::write(&log, event.to_string()).unwrap();
+        fs::write(&empty, "").unwrap();
+        let mut cache = Cache::default();
+        let first = cache.read(None, Some(&home), now, false);
+        assert_eq!(display(&first, now).0, ["Codex 周 75%"]);
+        let second = cache.read(None, Some(&home), now + 10_000, false);
+        assert_eq!(display(&second, now + 10_000).0, ["Codex 周 75%"]);
+        assert_eq!(cache.0[&log].read_at, now);
+        fs::write(&empty, "no sample").unwrap();
+        cache.read(None, Some(&home), now + 20_000, false);
+        assert_eq!(cache.0[&empty].read_at, now + 20_000);
+        assert_eq!(cache.0[&log].read_at, now);
+        assert!(cache
+            .read(None, Some(&home), now + 30_000, false)
+            .is_empty());
+        cache.read(None, Some(&home), now + 40_000, true);
+        assert_eq!(cache.0[&empty].read_at, now + 40_000);
+        fs::remove_file(&log).unwrap();
+        cache.read(None, Some(&home), now + 100_000, false);
+        assert_eq!(cache.0.len(), 1);
+        assert_eq!(cache.0[&empty].read_at, now + 100_000);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn path_checks_fold_case_without_permitting_other_session_trees() {
         let exe = std::env::current_exe().unwrap();
         let root = exe.parent().unwrap();
@@ -413,16 +490,14 @@ mod tests {
         invalid["timestamp"] = json!("2029-12-31T23:59:58Z");
         invalid["payload"]["rate_limits"]["primary"]["resets_at"] = json!(now / 1000 - 1);
         let bytes = format!("{valid}\n{invalid}\n{}\n", "x".repeat(270_000));
-        let mut latest = now - DAY;
-        let mut rows = vec![];
-        scan(
+        let mut rows = scan(
             &mut std::io::Cursor::new(bytes.as_bytes()),
             bytes.len() as u64,
             &mut vec![],
             now,
-            &mut latest,
-            &mut rows,
-        );
+        )
+        .unwrap();
+        let mut latest = rows[0].at;
         assert_eq!(latest, now - 8_000);
         assert!(!native_event(
             invalid.to_string().as_bytes(),

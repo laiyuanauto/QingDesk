@@ -22,7 +22,8 @@ pub struct Settings {
     pub data: Value,
     file: PathBuf,
     read_only: bool,
-    damaged: Option<(Vec<u8>, bool)>,
+    baseline: Option<Vec<u8>>,
+    repair_from_backup: Option<bool>,
 }
 
 pub fn root() -> PathBuf {
@@ -64,27 +65,46 @@ fn write_unique(path: &Path, contents: &[u8], suffix: &str) -> io::Result<PathBu
     Err(io::ErrorKind::AlreadyExists.into())
 }
 
-fn replace(path: &Path, contents: &[u8], damaged: Option<&[u8]>) -> io::Result<()> {
-    let tmp = write_unique(path, contents, "tmp")?;
-    let result = (|| {
-        if let Some(original) = damaged {
-            if fs::read(path)? != original || apps::config(path).is_some() {
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn replace(path: &Path, contents: &[u8], config: Option<&Settings>) -> io::Result<()> {
+    let check = || {
+        if let Some(s) = config {
+            if read_optional(path)? != s.baseline {
                 return Err(io::Error::other("配置已变更，请重新启动清桌。"));
             }
+        }
+        Ok(())
+    };
+    let tmp = write_unique(path, contents, "tmp")?;
+    let result = (|| {
+        check()?;
+        if let Some(original) = config
+            .filter(|s| s.repair_from_backup.is_some())
+            .and_then(|s| s.baseline.as_deref())
+        {
             // A repair must never replace the last known good .bak with corrupt bytes.
             write_unique(path, original, "corrupt")?;
         } else if path.try_exists()? {
             fs::copy(path, path.with_extension("json.bak"))?;
         }
-        for _ in 0..2 {
+        let mut retries = 2;
+        loop {
+            check()?;
             match fs::rename(&tmp, path) {
-                Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                Err(e) if retries > 0 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    retries -= 1;
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 result => return result,
             }
         }
-        fs::rename(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -99,24 +119,23 @@ impl Settings {
     fn load_from(dir: &Path, preview: bool) -> Self {
         let file = dir.join("config.json");
         let old = dir.with_file_name("QingDesk").join("config.json");
-        let exists = file.try_exists().unwrap_or(true);
-        let path = if exists || file.with_extension("json.bak").exists() {
-            &file
+        // Parse the exact bytes used for conflict detection, before normalizing widgets.
+        let disk = read_optional(&file);
+        let exists = !matches!(disk, Ok(None));
+        let baseline = disk.ok().flatten();
+        let (path, main) = if exists || file.with_extension("json.bak").exists() {
+            (&file, baseline.as_deref().and_then(apps::parse_config))
         } else {
-            &old
+            (&old, apps::config(&old))
         };
-        let main = apps::config(path);
-        let invalid = main.is_none() && path.try_exists().unwrap_or(true);
+        let invalid = main.is_none() && (exists || path.try_exists().unwrap_or(true));
         let loaded = main.or_else(|| apps::config(&path.with_extension("json.bak")));
         let locked = preview
             || !dir.is_absolute()
             || (exists && fs::OpenOptions::new().write(true).open(&file).is_err());
         // Legacy files are import sources only. Never replace them or lock the new profile.
-        let damaged = if invalid && exists && !locked {
-            fs::read(&file).ok().map(|bytes| (bytes, loaded.is_some()))
-        } else {
-            None
-        };
+        let repair_from_backup =
+            (invalid && baseline.is_some() && !locked).then_some(loaded.is_some());
         let mut data = loaded.unwrap_or_else(|| json!({}));
         if invalid || locked {
             data["ReplaceTaskbar"] = false.into();
@@ -133,15 +152,16 @@ impl Settings {
             data,
             file,
             read_only: locked || (invalid && exists),
-            damaged,
+            baseline,
+            repair_from_backup,
         }
     }
 
     pub fn repair(&mut self, owner: HWND) {
-        let Some((_, from_backup)) = &self.damaged else {
+        let Some(from_backup) = self.repair_from_backup else {
             return;
         };
-        let source = if *from_backup {
+        let source = if from_backup {
             "最近一次有效备份"
         } else {
             "默认设置"
@@ -160,20 +180,16 @@ impl Settings {
         }
     }
     fn rebuild(&mut self, consent: bool) -> io::Result<()> {
-        if let Some((original, _)) = self.damaged.as_ref().filter(|_| consent) {
-            replace(
-                &self.file,
-                &serde_json::to_vec_pretty(&self.data)?,
-                Some(original),
-            )?;
+        if consent && self.repair_from_backup.is_some() {
+            self.baseline = Some(self.persist(&self.data)?);
             self.read_only = false;
-            self.damaged = None;
+            self.repair_from_backup = None;
         }
         Ok(())
     }
 
     pub fn import_once(&mut self) {
-        if !self.read_only && !self.file.try_exists().unwrap_or(true) && !self.save(|_| {}) {
+        if !self.read_only && self.baseline.is_none() && !self.save(|_| {}) {
             self.read_only = true;
             self.data["ReplaceTaskbar"] = false.into();
             self.data["HideDesktopIconsOnStart"] = false.into();
@@ -185,14 +201,10 @@ impl Settings {
             "ShowIsland" | "NotifyAiFinished" | "HideDesktopIconsOnStart"
         ))
     }
-    fn persist(&self, updated: &Value) -> io::Result<()> {
-        // A file changed outside QingDesk must not silently displace the good .bak.
-        if self.file.try_exists()? && apps::config(&self.file).is_none() {
-            return Err(io::Error::other(
-                "配置文件无法读取，请重新启动清桌进行恢复。",
-            ));
-        }
-        write(&self.file, &serde_json::to_vec_pretty(updated)?)
+    fn persist(&self, updated: &Value) -> io::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec_pretty(updated)?;
+        replace(&self.file, &bytes, Some(self))?;
+        Ok(bytes)
     }
     pub fn save(&mut self, change: impl FnOnce(&mut Value)) -> bool {
         if self.read_only {
@@ -202,7 +214,8 @@ impl Settings {
         let mut updated = self.data.clone();
         change(&mut updated);
         match self.persist(&updated) {
-            Ok(()) => {
+            Ok(bytes) => {
+                self.baseline = Some(bytes);
                 self.data = updated;
                 true
             }
@@ -517,6 +530,41 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
     #[test]
+    fn saves_follow_the_last_written_bytes_and_reject_external_changes() {
+        let dir = std::env::temp_dir().join(format!("qingdesk-conflict-{}", std::process::id()));
+        let file = dir.join("config.json");
+        let bak = file.with_extension("json.bak");
+        let original = "\u{feff}{ \"extra\": 17, \"Widgets\": null }".as_bytes();
+        write(&file, original).unwrap();
+        let mut s = Settings::load_from(&dir, false);
+        assert!(s.toggle("ShowIsland"));
+        assert_eq!(fs::read(&bak).unwrap(), original);
+        let first = fs::read(&file).unwrap();
+        assert!(s.toggle("ShowIsland"));
+        assert_eq!(fs::read(&bak).unwrap(), first);
+
+        let edited = fs::read_to_string(&file).unwrap().replace("17", "18");
+        for bytes in [edited.as_bytes(), b"broken"] {
+            fs::write(&file, bytes).unwrap();
+            assert!(s.persist(&s.data).is_err());
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+            assert_eq!(fs::read(&bak).unwrap(), first);
+        }
+        fs::remove_file(&file).unwrap();
+        assert!(s.persist(&s.data).is_err());
+        assert!(!file.exists());
+        assert_eq!(fs::read(&bak).unwrap(), first);
+
+        let missing = Settings::load_from(&dir, false);
+        fs::write(&file, original).unwrap();
+        assert!(missing.persist(&missing.data).is_err());
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(fs::read(&bak).unwrap(), first);
+        fs::remove_file(file).unwrap();
+        fs::remove_file(bak).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
     fn corrupt_main_requires_consent_and_preserves_both_originals() {
         let dir = std::env::temp_dir().join(format!("qingdesk-repair-{}", std::process::id()));
         let file = dir.join("config.json");
@@ -586,7 +634,9 @@ mod tests {
         let dir = root.join("QingDesk-Rust");
         write(&old, b"invalid").unwrap();
         let mut s = Settings::load_from(&dir, false);
-        assert!(!s.read_only && s.damaged.is_none() && !s.flag("HideDesktopIconsOnStart"));
+        assert!(
+            !s.read_only && s.repair_from_backup.is_none() && !s.flag("HideDesktopIconsOnStart")
+        );
         s.import_once();
         assert!(apps::config(&s.file).is_some());
         assert_eq!(fs::read(&old).unwrap(), b"invalid");

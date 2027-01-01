@@ -3,8 +3,8 @@ fn main() {
     println!("cargo:rerun-if-changed={icon}");
     winresource::WindowsResource::new()
         .set_icon(icon)
-        .set("ProductName", "清桌 Rust")
-        .set("FileDescription", "QingDesk Rust")
+        .set("ProductName", "清桌")
+        .set("FileDescription", "清桌")
         .compile()
         .expect("Windows resource compiler");
 }

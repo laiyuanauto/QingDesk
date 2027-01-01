@@ -258,9 +258,11 @@ pub struct Slot {
     pub is_url: bool,
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase")]
 pub struct Ring {
+    #[serde(default)]
     pub popup_at_cursor: bool,
+    #[serde(default)]
     pub pin_ring: bool,
     pub slots: Vec<Slot>,
 }
@@ -353,8 +355,13 @@ fn save<T: Serialize + DeserializeOwned>(
     result
 }
 fn valid_ring(ring: &mut Ring) -> bool {
-    if ring.slots.len() > 512 {
-        return false;
+    // Validate before normalization can silently discard a broken or duplicate slot.
+    let mut seen = [false; 8];
+    for slot in &ring.slots {
+        if slot.index >= seen.len() || seen[slot.index] {
+            return false;
+        }
+        seen[slot.index] = true;
     }
     ring.normalize();
     true
@@ -436,7 +443,10 @@ impl Profile {
         self.settings = settings;
         Ok(())
     }
-    pub fn update_ring(&mut self, ring: Ring) -> io::Result<()> {
+    pub fn update_ring(&mut self, mut ring: Ring) -> io::Result<()> {
+        if !valid_ring(&mut ring) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let root = self.own()?.join("RingLauncher");
         // On first edit, preserve the old launcher's private shortcut and icon copies.
         for slot in &ring.slots {
@@ -715,6 +725,37 @@ mod tests {
         }
         fs::remove_dir(&dir).unwrap();
         assert!(preserved);
+    }
+    #[test]
+    fn invalid_ring_falls_back_without_displacing_the_good_backup() {
+        let dir = env::temp_dir().join(format!("QingDesk-ring-test-{}", unique()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let backup = path.with_extension("json.bak");
+        let good = br#"{"Slots":[{"Index":3,"LaunchTarget":"demo.lnk"}]}"#;
+        fs::write(&backup, good).unwrap();
+        for broken in [
+            r#"{"Slots":[{"Index":9}]}"#,
+            r#"{"Slots":[{"Index":0},{"Index":0}]}"#,
+            r#"{"PinRing":true}"#,
+        ] {
+            fs::write(&path, broken).unwrap();
+            let (loaded, recovered) =
+                load(std::slice::from_ref(&dir), "config.json", valid_ring).unwrap();
+            let mut ring = loaded.unwrap();
+            assert!(recovered);
+            assert_eq!(ring.slots.len(), 8);
+            assert_eq!(ring.slots[3].launch_target, "demo.lnk");
+            ring.pin_ring = true;
+            save(&path, &ring, valid_ring).unwrap();
+            assert_eq!(fs::read(&backup).unwrap(), good);
+            assert!(read(&path, valid_ring).unwrap().pin_ring);
+            assert!(fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+                entry.path().extension().is_some_and(|v| v == "corrupt")
+                    && fs::read_to_string(entry.path()).unwrap() == broken
+            }));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn old_profile_roundtrip_and_ring_migration() {

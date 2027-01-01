@@ -248,7 +248,11 @@ pub fn import(entries: &[Value]) -> Vec<App> {
 }
 
 pub fn config(path: &Path) -> Option<Value> {
-    let text = fs::read_to_string(path).ok()?;
+    parse_config(&fs::read(path).ok()?)
+}
+
+pub fn parse_config(bytes: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(bytes).ok()?;
     let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     (root.is_object() && (root["PinnedApps"].is_null() || root["PinnedApps"].is_array()))
         .then_some(root)

@@ -5,12 +5,11 @@ mod music;
 mod quota;
 mod sqlite;
 
-use activity::{Notifications, Status};
+use activity::Notifications;
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, Utc};
-use sqlite::Db;
 use std::{
     path::PathBuf,
-    sync::mpsc::{sync_channel, Receiver, SyncSender},
+    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
     thread,
     time::Duration,
 };
@@ -42,7 +41,8 @@ pub struct Update {
 
 pub struct Monitor {
     data: Receiver<(Update, Vec<String>)>,
-    commands: SyncSender<i32>,
+    refresh: SyncSender<()>,
+    commands: SyncSender<Option<i32>>,
     tracks: Receiver<music::Playback>,
     playback: music::Playback,
     recent: Vec<String>,
@@ -52,22 +52,29 @@ pub struct Monitor {
 impl Monitor {
     pub fn new() -> Self {
         let (send, data) = sync_channel(1);
+        let (refresh, requests) = sync_channel(1);
         let (commands, control) = sync_channel(1);
         let (music, tracks) = sync_channel(1);
         let _ = thread::Builder::new()
             .name("qingdesk-ai".into())
-            .spawn(move || worker(send));
+            .spawn(move || worker(send, requests));
         let _ = thread::Builder::new()
             .name("qingdesk-music".into())
             .spawn(move || music::worker(control, music));
         Self {
             data,
+            refresh,
             commands,
             tracks,
             playback: Default::default(),
             recent: vec![],
             last: Default::default(),
         }
+    }
+    pub fn refresh(&self) {
+        // A pending request already covers repeated clicks. Never block the UI.
+        let _ = self.refresh.try_send(());
+        let _ = self.commands.try_send(None);
     }
     pub fn poll(&mut self) -> Option<Update> {
         let mut changed = false;
@@ -97,7 +104,7 @@ impl Monitor {
     pub fn music_command(&self, command: i32) -> bool {
         (-1..=1).contains(&command)
             && self.playback.controls[(command + 1) as usize]
-            && self.commands.try_send(command).is_ok()
+            && self.commands.try_send(Some(command)).is_ok()
     }
 }
 
@@ -244,7 +251,7 @@ pub fn open_folder(chat: &Chat) -> bool {
         .is_some_and(crate::shell::launch)
 }
 
-fn worker(send: SyncSender<(Update, Vec<String>)>) {
+fn worker(send: SyncSender<(Update, Vec<String>)>, requests: Receiver<()>) {
     let profile = folder("USERPROFILE");
     let orca = folder("APPDATA").map(|p| p.join("orca"));
     let configured = match std::env::var_os("CODEX_HOME") {
@@ -258,15 +265,19 @@ fn worker(send: SyncSender<(Update, Vec<String>)>) {
             .as_ref()
             .map(|p| p.join(".gemini/antigravity/conversation_summaries.db")),
     ];
-    let mut cache = chats::Orca::default();
+    let mut orca_cache = chats::Cache::default();
+    let mut codex_cache = chats::Cache::default();
+    let mut ag_cache = chats::Cache::default();
+    let mut quota_cache = quota::Cache::default();
     let mut notifications = Notifications::default();
     let mut quota = Vec::new();
     let mut next_quota = 0;
     let mut next_detection = 0;
     let mut installed = [false; 3];
+    let mut force = false;
     loop {
         let now = Utc::now().timestamp_millis();
-        if now >= next_detection {
+        if force || now >= next_detection {
             installed = CLIENTS.map(|scheme| executable(scheme).is_some() || protocol(scheme));
             next_detection = now + 60_000;
         }
@@ -286,33 +297,29 @@ fn worker(send: SyncSender<(Update, Vec<String>)>) {
         });
         let (orca_items, orca_turns) = paths[0]
             .as_ref()
-            .map(|path| cache.read(path, now))
+            .map(|path| orca_cache.orca(path, now, force))
             .unwrap_or_default();
         let (codex_items, native) = state
-            .and_then(|path| {
-                let db = Db::open(path)?;
-                Some(chats::codex(
-                    &db,
-                    &path.with_file_name("thread_history_1.sqlite"),
-                    now,
-                ))
-            })
+            .map(|path| codex_cache.codex(path, now, force))
             .unwrap_or_default();
         let (ag_items, standalone) = paths[2]
             .as_deref()
-            .and_then(Db::open)
-            .map(|db| chats::antigravity(&db))
+            .map(|path| ag_cache.antigravity(path, now, force))
             .unwrap_or_default();
-        let conversations = [orca_items, codex_items, ag_items]
-            .map(|items| items.into_iter().map(|item| item.into_chat(now)).collect());
         let turns = activity::merge(native, orca_turns, standalone, now);
+        let running = activity::running_keys(&turns);
+        let conversations = [orca_items, codex_items, ag_items].map(|items| {
+            items
+                .into_iter()
+                .map(|item| item.into_chat(now, &running))
+                .collect()
+        });
         let finished = notifications.observe(&turns, now);
-        if now >= next_quota || !finished.is_empty() {
-            quota = quota::read(orca.as_deref(), codex, now);
+        if force || now >= next_quota || !finished.is_empty() {
+            quota = quota_cache.read(orca.as_deref(), codex, now, force);
             next_quota = now + 20_000;
         }
         let (weekly, details) = quota::display(&quota, now);
-        let running = turns.iter().filter(|t| t.status == Status::Running).count();
         let recent = turns
             .iter()
             .take(3)
@@ -331,14 +338,18 @@ fn worker(send: SyncSender<(Update, Vec<String>)>) {
             available,
             weekly,
             details,
-            running,
+            running: running.len(),
             finished,
             music: None,
         };
         if send.send((update, recent)).is_err() {
             return;
         }
-        thread::sleep(Duration::from_secs(3));
+        force = match requests.recv_timeout(Duration::from_secs(3)) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
     }
 }
 
@@ -357,18 +368,24 @@ mod tests {
     }
 
     #[test]
-    fn music_refresh_does_not_replay_a_completed_task() {
+    fn manual_refresh_coalesces_and_music_does_not_replay_a_completed_task() {
         let (send, data) = sync_channel(1);
-        let (commands, _control) = sync_channel(1);
+        let (refresh, requests) = sync_channel(1);
+        let (commands, control) = sync_channel(1);
         let (music, tracks) = sync_channel(1);
         let mut monitor = Monitor {
             data,
+            refresh,
             commands,
             tracks,
             playback: Default::default(),
             recent: vec![],
             last: Default::default(),
         };
+        monitor.refresh();
+        monitor.refresh();
+        assert_eq!(requests.try_iter().count(), 1);
+        assert_eq!(control.try_recv(), Ok(None));
         assert!(monitor.poll().is_none());
         send.send((
             Update {

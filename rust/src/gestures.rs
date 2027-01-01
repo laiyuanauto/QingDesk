@@ -94,6 +94,17 @@ impl Gestures {
     pub fn show_ring(&mut self) {
         self.0.with(Ui::show_ring);
     }
+    pub fn resume(&mut self) {
+        self.0.with(|ui| {
+            ui.action = None;
+            ui.hide_trail();
+            if let Some(listener) = ui.listener.as_ref().filter(|s| s.running()) {
+                listener.resume();
+            } else if ui.data.settings.enabled && ui.enable(true).is_err() {
+                ui.log("唤醒后未能恢复手势，请选择「修复鼠标监听」。");
+            }
+        });
+    }
     pub fn take_action(&mut self) -> Option<Action> {
         self.0.with(|ui| ui.action.take()).flatten()
     }
@@ -253,6 +264,34 @@ fn draw_path(canvas: &Canvas, points: &[Point], left: i32, top: i32, width: i32)
         )
     }
 }
+
+// Keep the most recent part of a very large multi-monitor stroke in a 4 MiB DIB.
+fn trail_bounds(points: &[Point], margin: i32) -> Option<(&[Point], RECT)> {
+    let last = points.last()?;
+    let (mut left, mut top, mut right, mut bottom) = (last.x, last.y, last.x, last.y);
+    let mut result = None;
+    for (i, p) in points.iter().enumerate().rev().skip(1) {
+        left = left.min(p.x);
+        top = top.min(p.y);
+        right = right.max(p.x);
+        bottom = bottom.max(p.y);
+        let w = (right - left) as i64 + 2 * i64::from(margin);
+        let h = (bottom - top) as i64 + 2 * i64::from(margin);
+        if w > 32768 || h > 32768 || w * h > 1024 * 1024 {
+            break;
+        }
+        result = Some((
+            &points[i..],
+            RECT {
+                left: (left as i32).checked_sub(margin)?,
+                top: (top as i32).checked_sub(margin)?,
+                right: (right as i32).checked_add(margin)?,
+                bottom: (bottom as i32).checked_add(margin)?,
+            },
+        ));
+    }
+    result
+}
 impl Ui {
     fn enabled(&self) -> bool {
         self.listener.as_ref().is_some_and(Listener::running)
@@ -270,18 +309,24 @@ impl Ui {
         Ok(())
     }
     fn receive(&mut self) {
+        let mut preview = None;
         while let Some((timestamp, event)) = self.listener.as_ref().and_then(Listener::next_event) {
+            // A release or cancellation in the queue supersedes the pending preview.
+            preview = None;
             // Modal dialogs can run nested message loops. Never execute a stale gesture.
             if timestamp.elapsed() > Duration::from_secs(1) {
                 self.hide_trail();
                 continue;
             }
             match event {
-                Event::Preview(points, scale) => self.preview(&points, scale),
+                Event::Preview(points, scale) => preview = Some((points, scale)),
                 Event::Complete(points, scale) => self.complete(&points, scale),
                 Event::Cancel => self.hide_trail(),
                 Event::ReplayFailed => self.feedback("无法恢复右键菜单", false),
             }
+        }
+        if let Some((points, scale)) = preview {
+            self.preview(&points, scale);
         }
     }
     fn hide_trail(&self) {
@@ -303,25 +348,17 @@ impl Ui {
         }
     }
     fn preview(&self, points: &[Point], scale: f64) {
-        let Some(first) = points.first() else { return };
-        let (mut l, mut t, mut r, mut b) = (first.x, first.y, first.x, first.y);
-        for p in points {
-            l = l.min(p.x);
-            t = t.min(p.y);
-            r = r.max(p.x);
-            b = b.max(p.y)
-        }
-        let margin = (6. * scale) as i32;
-        let (w, h) = (
-            (r - l) as i64 + 2 * margin as i64,
-            (b - t) as i64 + 2 * margin as i64,
-        );
-        // Bound the transient DIB even when crossing multiple high-DPI screens.
-        if w > 32768 || h > 32768 || w * h > 16_000_000 {
+        let Some((points, bounds)) = trail_bounds(points, (6. * scale) as i32) else {
+            self.hide_trail();
             return;
-        }
-        let (left, top) = (l as i32 - margin, t as i32 - margin);
-        if let Ok(canvas) = Canvas::new(w as i32, h as i32, 1.) {
+        };
+        let RECT {
+            left,
+            top,
+            right,
+            bottom,
+        } = bounds;
+        if let Ok(canvas) = Canvas::new(right - left, bottom - top, 1.) {
             draw_path(&canvas, points, left, top, (4. * scale) as i32);
             self.render_trail(canvas, left, top, 16000);
         }
@@ -434,6 +471,35 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_trails_show_the_recent_segment_within_budget() {
+        let points = [
+            Point::at(-3000, -3000),
+            Point::at(-200, 0),
+            Point::at(800, 900),
+        ];
+        let (visible, bounds) = trail_bounds(&points, 6).unwrap();
+        assert_eq!(visible.len(), 2);
+        assert_eq!((bounds.left, bounds.top), (-206, -6));
+        assert_eq!((bounds.right, bounds.bottom), (806, 906));
+        assert!(trail_bounds(&points[..2], 6).is_none());
+        assert!(trail_bounds(&[Point::at(i32::MAX, 0); 2], 6).is_none());
+    }
+
+    #[test]
+    fn resume_clears_stale_action_and_respects_disabled_gestures() {
+        let mut profile = Profile::default();
+        profile.settings.enabled = false;
+        let mut gestures = Gestures::from_profile(profile);
+        gestures
+            .0
+            .with(|ui| ui.action = Some(Action::DesktopDrawer));
+        gestures.resume();
+        assert_eq!(gestures.take_action(), None);
+        assert!(!gestures.enabled());
+        assert!(gestures.0.with(|ui| ui.trail.is_invalid()).unwrap());
+    }
 
     #[test]
     fn nested_modal_callbacks_leave_pending_actions_intact() {

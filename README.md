@@ -2,7 +2,7 @@
 
 清桌是一款 Windows 桌面助手。常用应用放在底部 Dock，其余图标收进抽屉。需要看 AI 任务进度时，点一下屏幕上方的灵动岛。
 
-**[下载 Rust v0.2.0 · Windows x64](https://github.com/laiyuanauto/QingDesk/releases/download/rust-v0.2.0/QingDesk-Rust-v0.2.0-win-x64-portable.zip)** · [WPF v1.2.2](https://github.com/laiyuanauto/QingDesk/releases/tag/v1.2.2) · [查看所有版本](https://github.com/laiyuanauto/QingDesk/releases) · [MIT 许可证](LICENSE)
+**[下载 Rust v0.2.2 · Windows x64](https://github.com/laiyuanauto/QingDesk/releases/download/rust-v0.2.2/QingDesk-Rust-v0.2.2-win-x64-portable.zip)** · [WPF v1.2.2](https://github.com/laiyuanauto/QingDesk/releases/tag/v1.2.2) · [查看所有版本](https://github.com/laiyuanauto/QingDesk/releases) · [MIT 许可证](LICENSE)
 
 ## 使用 Rust 原生版
 
@@ -10,7 +10,9 @@
 
 Rust 版提供可配置的 Dock、运行中应用区、桌面抽屉、系统顶栏、AI 灵动岛、小组件、手势圆环和 `Alt + A` 区域截图。可在菜单中开启任务栏替代模式。
 
-[使用、恢复与构建说明](rust/README.md) · [Rust 源码](rust/) · [版本说明与 SHA-256 校验值](https://github.com/laiyuanauto/QingDesk/releases/tag/rust-v0.2.0)
+v0.2.2 把运行窗口扫描移到后台，减少重复读取对话记录。若清桌持续无响应，守护进程会尝试恢复清桌隐藏的 Windows 任务栏和桌面图标。
+
+[使用、恢复与构建说明](rust/README.md) · [Rust 源码](rust/) · [版本说明与 SHA-256 校验值](https://github.com/laiyuanauto/QingDesk/releases/tag/rust-v0.2.2)
 
 ## 使用 WPF 版
 

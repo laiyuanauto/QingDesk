@@ -1,6 +1,12 @@
-use std::{collections::HashMap, mem::size_of, path::Path};
+use std::{
+    collections::HashMap,
+    mem::size_of,
+    path::Path,
+    sync::mpsc::{sync_channel, Receiver, SyncSender},
+    time::{Duration, Instant},
+};
 use windows::{
-    core::{Owned, BOOL, HRESULT, PWSTR},
+    core::{w, Owned, BOOL, HRESULT, PWSTR},
     Win32::{
         Foundation::{
             CO_E_OBJNOTCONNECTED, HWND, LPARAM, RPC_E_DISCONNECTED, RPC_E_SERVER_DIED,
@@ -8,7 +14,10 @@ use windows::{
         },
         Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
         System::{
-            Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+            Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                COINIT_APARTMENTTHREADED,
+            },
             Threading::{
                 OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
                 PROCESS_QUERY_LIMITED_INFORMATION,
@@ -24,7 +33,8 @@ use windows::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
-    pub hwnd: HWND,
+    hwnd: usize,
+    pid: u32,
     pub title: String,
     pub path: String,
     pub minimized: bool,
@@ -106,10 +116,9 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-// The proxy belongs to the UI apartment. Keep it in the run loop's state so it
-// drops before CoUninitialize, including on early return.
+// The COM proxy never leaves its worker. Only window IDs and owned data cross threads.
 #[derive(Default)]
-pub struct Snapshot {
+struct Snapshot {
     desktops: Option<IVirtualDesktopManager>,
 }
 
@@ -120,13 +129,13 @@ fn disconnected(hr: HRESULT) -> bool {
 }
 
 impl Snapshot {
-    pub fn snapshot(&mut self, previous: &[Group]) -> Vec<Group> {
+    fn snapshot(&mut self, previous: &[Group], use_com: bool) -> Vec<Group> {
         let mut handles: Vec<HWND> = Vec::new();
         if unsafe { EnumWindows(Some(collect), LPARAM(&mut handles as *mut _ as isize)) }.is_err() {
             return previous.to_vec();
         }
         // DWM still excludes cloaked windows while Explorer's COM service is unavailable.
-        if self.desktops.is_none() {
+        if use_com && self.desktops.is_none() {
             self.desktops =
                 unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }
                     .ok();
@@ -160,19 +169,162 @@ impl Snapshot {
                 title => title,
             };
             Some(Task {
-                hwnd,
+                hwnd: hwnd.0 as usize,
+                pid,
                 title: title.to_owned(),
                 path: path.clone(),
                 minimized: unsafe { IsIconic(hwnd).as_bool() },
             })
         });
-        group_tasks(tasks, foreground, previous)
+        group_tasks(tasks, foreground.0 as usize, previous)
+    }
+}
+
+struct Worker {
+    request: SyncSender<bool>,
+    result: Receiver<Vec<Group>>,
+}
+
+impl Worker {
+    fn start(mut previous: Vec<Group>, use_com: bool) -> std::io::Result<Self> {
+        let (request, work) = sync_channel::<bool>(1);
+        let (send, result) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("dock-windows".into())
+            .spawn(move || {
+                let initialized =
+                    use_com && unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+                let mut source = Snapshot::default();
+                while let Ok(reset) = work.recv() {
+                    if reset {
+                        source.desktops = None;
+                    }
+                    previous = source.snapshot(&previous, initialized);
+                    if send.send(previous.clone()).is_err() {
+                        break;
+                    }
+                }
+                drop(source);
+                if initialized {
+                    unsafe { CoUninitialize() }
+                }
+            })?;
+        Ok(Self { request, result })
+    }
+}
+
+pub struct Tracker {
+    worker: Worker,
+    dock: HWND,
+    shell_message: u32,
+    last: Option<Instant>,
+    busy: bool,
+    changed: bool,
+    reset: bool,
+    fallback: bool,
+}
+
+impl Tracker {
+    pub fn new(dock: HWND) -> Result<Self, String> {
+        let worker = Worker::start(Vec::new(), true).map_err(|e| e.to_string())?;
+        let message = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+        let hooked = message != 0
+            && unsafe { !GetShellWindow().is_invalid() && RegisterShellHookWindow(dock).as_bool() };
+        Ok(Self {
+            worker,
+            dock,
+            shell_message: if hooked { message } else { 0 },
+            last: None,
+            busy: false,
+            changed: true,
+            reset: false,
+            fallback: false,
+        })
+    }
+
+    pub fn shell_event(&mut self, msg: &MSG) -> bool {
+        if self.shell_message == 0 || msg.message != self.shell_message || msg.hwnd != self.dock {
+            return false;
+        }
+        // Ignore title redraws and coalesce bursts of creation / focus messages.
+        self.changed |= matches!(
+            msg.wParam.0 as u32 & 0x7fff,
+            HSHELL_WINDOWCREATED
+                | HSHELL_WINDOWDESTROYED
+                | HSHELL_WINDOWACTIVATED
+                | HSHELL_WINDOWREPLACED
+                | HSHELL_WINDOWREPLACING
+                | HSHELL_GETMINRECT
+        );
+        true
+    }
+
+    pub fn resume(&mut self) {
+        if self.busy {
+            // Give an outstanding call a fresh deadline after suspend.
+            self.last = Some(Instant::now());
+        }
+        self.reset = true;
+    }
+
+    pub fn poll(&mut self, groups: &mut Vec<Group>) -> bool {
+        let mut redraw = false;
+        let elapsed = self.last.map_or(Duration::MAX, |t| t.elapsed());
+        if self.busy {
+            match self.worker.result.try_recv() {
+                Ok(next) => {
+                    if !self.reset && *groups != next {
+                        *groups = next;
+                        redraw = true;
+                    }
+                }
+                Err(_) if elapsed < Duration::from_secs(5) => return false,
+                Err(_) => {
+                    // Abandon a stuck Explorer proxy once. Never join it or spawn a retry loop.
+                    if self.fallback {
+                        return false;
+                    }
+                    let Ok(worker) = Worker::start(groups.clone(), false) else {
+                        self.last = Some(Instant::now());
+                        return false;
+                    };
+                    self.fallback = true;
+                    self.worker = worker;
+                    self.reset = true;
+                }
+            }
+            self.busy = false;
+        }
+        let interval = if self.changed {
+            Duration::from_millis(200)
+        } else if self.shell_message != 0 {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        };
+        if (self.reset || elapsed >= interval) && self.worker.request.try_send(self.reset).is_ok() {
+            self.last = Some(Instant::now());
+            self.busy = true;
+            self.changed = false;
+            self.reset = false;
+        }
+        redraw
+    }
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        if self.shell_message != 0 {
+            unsafe {
+                let _ = DeregisterShellHookWindow(self.dock);
+            }
+        }
     }
 }
 
 fn group_tasks(
     tasks: impl IntoIterator<Item = Task>,
-    foreground: HWND,
+    foreground: usize,
     previous: &[Group],
 ) -> Vec<Group> {
     let mut groups = Vec::<Group>::new();
@@ -183,7 +335,7 @@ fn group_tasks(
                 .file_name()
                 .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
         {
-            format!("hwnd:{:x}", task.hwnd.0 as usize)
+            format!("hwnd:{:x}", task.hwnd)
         } else {
             task.path.to_lowercase()
         };
@@ -210,15 +362,15 @@ fn group_tasks(
 }
 
 pub fn select(task: &Task) {
-    let Some((pid, _)) = candidate(task.hwnd) else {
+    let mut hwnd = HWND(task.hwnd as _);
+    let Some((pid, _)) = candidate(hwnd) else {
         return;
     };
     // A window may have closed and its HWND been recycled while a selection menu was open.
-    if !task.path.is_empty() && image_path(pid).as_ref() != Some(&task.path) {
+    if pid != task.pid || (!task.path.is_empty() && image_path(pid).as_ref() != Some(&task.path)) {
         return;
     }
     unsafe {
-        let mut hwnd = task.hwnd;
         if IsIconic(hwnd).as_bool() {
             if !ShowWindowAsync(hwnd, SW_RESTORE).as_bool() {
                 return;
@@ -250,11 +402,47 @@ mod tests {
 
     fn task(id: usize, path: &str) -> Task {
         Task {
-            hwnd: HWND(id as _),
+            hwnd: id,
+            pid: 1,
             title: format!("Demo {id}"),
             path: path.to_owned(),
             minimized: false,
         }
+    }
+
+    #[test]
+    fn stalled_scan_never_queues_duplicates_or_overwrites_a_resumed_dock() {
+        let (request, work) = sync_channel(1);
+        let (send, result) = sync_channel(1);
+        let mut tracker = Tracker {
+            worker: Worker { request, result },
+            dock: HWND::default(),
+            shell_message: 0,
+            last: None,
+            busy: false,
+            changed: true,
+            reset: false,
+            fallback: false,
+        };
+        let mut groups = group_tasks([task(1, "demo")], 1, &[]);
+        assert!(!tracker.poll(&mut groups));
+        assert_eq!(work.try_recv(), Ok(false));
+        tracker.last = Some(Instant::now() - Duration::from_secs(60));
+        tracker.resume();
+        for _ in 0..100 {
+            assert!(!tracker.poll(&mut groups));
+        }
+        assert!(work.try_recv().is_err());
+        assert!(!tracker.fallback);
+        send.try_send(vec![]).unwrap();
+        assert!(!tracker.poll(&mut groups));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(work.try_recv(), Ok(true));
+        tracker.last = Some(Instant::now() - Duration::from_secs(6));
+        assert!(!tracker.poll(&mut groups));
+        assert!(tracker.fallback && tracker.busy);
+        assert_eq!(groups.len(), 1);
+        assert!(send.try_send(vec![]).is_err());
     }
 
     #[test]
@@ -288,7 +476,7 @@ mod tests {
         let host = r"C:\Windows\System32\ApplicationFrameHost.exe";
         let groups = group_tasks(
             [task(1, host), task(2, host), task(3, ""), task(4, "")],
-            HWND::default(),
+            0,
             &[],
         );
         assert_eq!(groups.len(), 4);

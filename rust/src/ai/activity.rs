@@ -89,6 +89,14 @@ pub(super) fn merge(
     native
 }
 
+pub(super) fn running_keys(turns: &[Turn]) -> HashSet<&str> {
+    turns
+        .iter()
+        .filter(|t| t.status == Running)
+        .map(|t| t.key.as_str())
+        .collect()
+}
+
 #[derive(Default)]
 pub(super) struct Notifications {
     enabled: Option<i64>,

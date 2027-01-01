@@ -252,7 +252,7 @@ pub(crate) struct Guard {
 }
 
 impl Guard {
-    pub(crate) fn start() -> Result<Self, String> {
+    pub(crate) fn start(dock: HWND) -> Result<Self, String> {
         unsafe {
             let token = format!(
                 "{:032x}",
@@ -270,6 +270,7 @@ impl Guard {
                 .arg(ARG)
                 .arg(std::process::id().to_string())
                 .arg(token)
+                .arg((dock.0 as usize).to_string())
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .spawn()
                 .map_err(|e| e.to_string())?;
@@ -285,7 +286,9 @@ impl Guard {
     }
 
     pub(crate) fn sync(&mut self, hide_bars: bool, hide_icons: bool) -> bool {
-        if !matches!(self.child.try_wait(), Ok(None)) {
+        if !matches!(self.child.try_wait(), Ok(None))
+            || unsafe { WaitForSingleObject(*self.stop, 0) } != WAIT_TIMEOUT
+        {
             return false;
         }
         if !self.armed {
@@ -323,11 +326,36 @@ impl Drop for Guard {
     }
 }
 
-unsafe fn watch(pid: u32, token: &str) -> windows::core::Result<()> {
+fn responds(dock: HWND) -> bool {
+    unsafe {
+        SendMessageTimeoutW(
+            dock,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+            800,
+            None,
+        )
+        .0 != 0
+    }
+}
+
+fn stalled(misses: &mut u8, responsive: bool) -> bool {
+    // Count real failed probes, never time spent asleep or a single slow frame.
+    *misses = if responsive {
+        0
+    } else {
+        misses.saturating_add(1)
+    };
+    *misses >= 5
+}
+
+unsafe fn watch(owner_pid: u32, token: &str, dock: HWND) -> windows::core::Result<()> {
     let marker = format!("{PREFIX}{}", token.to_ascii_lowercase());
-    let owner = Owned::new(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
+    let owner = Owned::new(OpenProcess(PROCESS_SYNCHRONIZE, false, owner_pid)?);
     let stop = Owned::new(OpenEventW(
-        SYNCHRONIZATION_SYNCHRONIZE,
+        SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE,
         false,
         &event_name(&marker, "Stop"),
     )?);
@@ -337,11 +365,18 @@ unsafe fn watch(pid: u32, token: &str) -> windows::core::Result<()> {
         &event_name(&marker, "Ready"),
     )?);
     let handles = [*owner, *stop];
-    if WaitForMultipleObjects(&handles, false, 0) != WAIT_TIMEOUT {
+    if WaitForMultipleObjects(&handles, false, 0) != WAIT_TIMEOUT || pid(dock) != owner_pid {
         return Ok(());
     }
     SetEvent(*ready)?;
-    WaitForMultipleObjects(&handles, false, INFINITE);
+    let mut misses = 0;
+    while WaitForMultipleObjects(&handles, false, 2000) == WAIT_TIMEOUT {
+        if pid(dock) != owner_pid || stalled(&mut misses, responds(dock)) {
+            // Disarm the UI before restoring, even if it resumes during cleanup.
+            let _ = SetEvent(*stop);
+            break;
+        }
+    }
     // Keep Ready and Stop alive through cleanup. The parent may already be gone.
     let marker = HSTRING::from(marker);
     retry_restore(|| restore(&marker));
@@ -353,11 +388,11 @@ pub fn try_run(args: &[String]) -> bool {
     if args.get(1).map(String::as_str) != Some(ARG) {
         return false;
     }
-    if let [_, _, pid, token] = args {
-        if let Ok(pid) = pid.parse::<u32>() {
-            if pid != 0 && valid_token(token) {
+    if let [_, _, pid, token, handle] = args {
+        if let (Ok(pid), Ok(handle)) = (pid.parse::<u32>(), handle.parse::<usize>()) {
+            if pid != 0 && handle != 0 && valid_token(token) {
                 unsafe {
-                    let _ = watch(pid, token);
+                    let _ = watch(pid, token, HWND(handle as _));
                 }
             }
         }
@@ -369,6 +404,31 @@ pub fn try_run(args: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watchdog_requires_consecutive_failed_pings() {
+        let mut misses = 0;
+        for _ in 0..4 {
+            assert!(!stalled(&mut misses, false));
+        }
+        assert!(!stalled(&mut misses, true));
+        for _ in 0..4 {
+            assert!(!stalled(&mut misses, false));
+        }
+        assert!(stalled(&mut misses, false));
+    }
+
+    #[test]
+    fn hung_window_probe_returns_without_waiting_for_a_message_loop() {
+        unsafe {
+            let window = fixture(None);
+            assert!(responds(window));
+            let handle = window.0 as usize;
+            let probe = std::thread::spawn(move || responds(HWND(handle as _)));
+            assert!(!probe.join().unwrap());
+            DestroyWindow(window).unwrap();
+        }
+    }
 
     unsafe fn fixture(parent: Option<HWND>) -> HWND {
         CreateWindowExW(

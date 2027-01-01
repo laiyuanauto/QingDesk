@@ -65,7 +65,7 @@ impl Desktop {
             return Ok(());
         }
         if self.guard.is_none() {
-            match Guard::start() {
+            match Guard::start(self.hwnd) {
                 Ok(guard) => self.guard = Some(guard),
                 Err(e) => {
                     self.taskbar = false;

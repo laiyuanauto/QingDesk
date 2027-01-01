@@ -192,7 +192,7 @@ fn next_poll(command: Option<i32>, seconds: u64) -> Duration {
     }
 }
 
-pub(super) fn worker(commands: Receiver<i32>, updates: SyncSender<Playback>) {
+pub(super) fn worker(commands: Receiver<Option<i32>>, updates: SyncSender<Playback>) {
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
         return;
     }
@@ -232,7 +232,12 @@ pub(super) fn worker(commands: Receiver<i32>, updates: SyncSender<Playback>) {
                 }
             };
             command = match commands.recv_timeout(next_poll(command, delay)) {
-                Ok(cmd) => Some(cmd),
+                Ok(Some(cmd)) => Some(cmd),
+                Ok(None) => {
+                    // Reacquire the session manager after resume, without sending playback commands.
+                    manager = None;
+                    None
+                }
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };

@@ -45,7 +45,7 @@ pub struct Panels {
     monitor: ai::Monitor,
     model: ai::Update,
     expanded: bool,
-    dirty: bool,
+    dirty: [bool; 7],
     drag: Option<(usize, POINT, RECT)>,
     last_alert: Option<(Instant, String)>,
     rendered: [bool; 7],
@@ -66,6 +66,12 @@ fn dimensions(i: usize) -> (i32, i32) {
         2 => (312, 184),
         _ => (446, 224),
     }
+}
+// Keep the default spacing, then shrink gaps and margins before allowing overlap.
+fn chat_slot(start: i32, end: i32, size: i32, count: i32, slot: i32) -> i32 {
+    let first = start.min(end - count * size).max(8);
+    let step = ((end - size - first) / (count - 1).max(1)).clamp(0, size + 14);
+    first + slot * step
 }
 fn place(
     i: usize,
@@ -102,23 +108,37 @@ fn place(
         (work.top as f32 / scale).ceil() as i32
     };
     let left = (work.left as f32 / scale).ceil() as i32;
-    if i >= 3 && x == 28 && y == standard_y {
-        let index = CLIENT[..i - 3]
-            .iter()
-            .enumerate()
-            .filter(|(j, k)| available[**k] && settings["Widgets"][KEYS[3 + j]]["Visible"] != false)
-            .count() as i32;
-        let rows = ((bottom - top - 226 - 8 - h) / 238 + 1).clamp(1, 3);
-        let col = if index < rows { 0 } else { 1 };
-        let line = if col == 0 { index } else { index - rows };
-        x += col * (w + 14);
-        y = 226 + line * 238;
-        if line > 0 && y + h + top > bottom - 8 {
-            y = bottom - top - h - 8;
+    let mut bottom_gap = 8;
+    if x == standard_x && y == standard_y {
+        let (chat_width, chat_height) = dimensions(3);
+        let visible = CLIENT.iter().enumerate().filter(|(j, k)| {
+            available[**k] && settings["Widgets"][KEYS[3 + j]]["Visible"] != false
+        });
+        let count = visible.clone().count() as i32;
+        let rows = ((bottom - top - 226 - 8 - chat_height) / 238 + 1).clamp(1, 3);
+        let columns = ((count + rows - 1) / rows)
+            .min((right - left - 16) / chat_width)
+            .max(1);
+        // Leave room for the utility widgets above the tallest chat column.
+        let tallest = (count + columns - 1) / columns;
+        let space = bottom - top - tallest * chat_height - dimensions(0).1;
+        bottom_gap = (space - 8).clamp(0, 8);
+        if i < 3 {
+            y = y.min(space - bottom_gap - 2);
+        } else {
+            let index = visible.take_while(|(j, _)| *j < i - 3).count() as i32;
+            let col = (index / rows).min(columns - 1);
+            let lines = if col + 1 == columns {
+                count - col * rows
+            } else {
+                rows
+            };
+            x = left + chat_slot(28 - left, right - left - 8, w, columns, col);
+            y = chat_slot(226, bottom - top - bottom_gap, h, lines, index - col * rows);
         }
     }
     let x = x.clamp(left + 8, (right - w - 8).max(left + 8));
-    let y = (y + top).clamp(top + 6, (bottom - h - 8).max(top + 6));
+    let y = (y + top).clamp(top + 6, (bottom - h - bottom_gap).max(top + 6));
     (
         (x as f32 * scale).round() as i32,
         (y as f32 * scale).round() as i32,
@@ -145,12 +165,25 @@ fn row(y: i32, first: i32, height: i32) -> Option<usize> {
     (y >= first).then(|| ((y - first) / height) as usize)
 }
 
+fn mark_ai_changes(dirty: &mut [bool; 7], old: &ai::Update, new: &ai::Update, expanded: bool) {
+    if old.available != new.available {
+        // The default widget positions depend on the number of visible chat windows.
+        dirty[..ISLAND].fill(true);
+    } else {
+        for (i, client) in CLIENT.into_iter().enumerate() {
+            dirty[i + 3] |= old.conversations[client] != new.conversations[client];
+        }
+    }
+    // Recent activity and cover art are held separately by Monitor.
+    dirty[ISLAND] |= expanded || old.weekly != new.weekly || old.running != new.running;
+}
+
 impl Panels {
     pub fn new(owner: HWND) -> Result<Self, String> {
         let mut windows = vec![];
         for title in LABELS.into_iter().chain(["灵动岛"]) {
             windows.push(
-                unsafe { crate::window(&HSTRING::from(format!("清桌 Rust · {title}"))) }
+                unsafe { crate::window(&HSTRING::from(format!("清桌 · {title}"))) }
                     .map_err(|e| e.to_string())?,
             );
         }
@@ -161,7 +194,7 @@ impl Panels {
             monitor: ai::Monitor::new(),
             model: Default::default(),
             expanded: false,
-            dirty: true,
+            dirty: [true; 7],
             drag: None,
             last_alert: None,
             rendered: [false; 7],
@@ -179,15 +212,18 @@ impl Panels {
     ) -> Result<(), String> {
         let scale = screen.dpi as f32 / 96.;
         let bar = s.flag("ReplaceTaskbar");
-        let new_feeds = self.feeds.tick(&s.data);
+        for (dirty, updated) in self.dirty.iter_mut().zip(self.feeds.tick(&s.data)) {
+            *dirty |= updated;
+        }
         let fresh = self.monitor.poll();
         if let Some(m) = fresh {
             if !m.finished.is_empty() && s.flag("NotifyAiFinished") {
                 let text = m.finished.join("  ·  ");
                 desk.notify("清桌 · AI 任务完成", &text);
                 self.last_alert = Some((Instant::now(), text));
+                self.dirty[ISLAND] = true;
             }
-            self.dirty |= m != self.model || self.expanded;
+            mark_ai_changes(&mut self.dirty, &self.model, &m, self.expanded);
             self.model = m;
         }
         if let Some(list) = self.feeds.cities.take() {
@@ -210,8 +246,8 @@ impl Panels {
                         v["WeatherLat"] = city["latitude"].clone();
                         v["WeatherLon"] = city["longitude"].clone()
                     });
-                    self.feeds.weather = Value::Null;
-                    self.feeds.refresh();
+                    self.feeds.reset_weather();
+                    self.dirty[0] = true;
                 }
             }
         }
@@ -221,14 +257,13 @@ impl Panels {
             .is_some_and(|(t, _)| t.elapsed() >= Duration::from_secs(7))
         {
             self.last_alert = None;
-            self.dirty = true
+            self.dirty[ISLAND] = true;
         }
-        if self
-            .drag
-            .is_some_and(|(i, _, _)| unsafe { GetCapture() } != self.windows[i])
-        {
-            self.drag = None;
-            self.dirty = true;
+        if let Some((i, _, _)) = self.drag {
+            if unsafe { GetCapture() } != self.windows[i] {
+                self.drag = None;
+                self.dirty[i] = true;
+            }
         }
         let elevate = s.flag("IslandOnTop") || self.last_alert.is_some() || self.expanded;
         for (i, &h) in self.windows.iter().enumerate() {
@@ -252,13 +287,14 @@ impl Panels {
             }
             let restore = !self.rendered[i]
                 || unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() };
-            if changed || restore || self.dirty || (new_feeds && i < 3) {
+            if changed || restore || self.dirty[i] {
                 if i == ISLAND {
                     self.island_music_y = self.island(h, screen, scale, bar)?;
                 } else {
                     let (x, y) = place(i, &s.data, screen, scale, bar, &self.model.available);
                     self.widget(i, h, x, y, scale, &s.data)?;
                 }
+                self.dirty[i] = false;
             }
             if changed || restore || (i == ISLAND && elevate != self.last_on_top) {
                 if restore {
@@ -271,7 +307,6 @@ impl Panels {
             self.rendered[i] = true;
         }
         self.last_on_top = elevate;
-        self.dirty = false;
         Ok(())
     }
     fn widget(
@@ -514,8 +549,14 @@ impl Panels {
         })
     }
     pub fn refresh(&mut self) {
-        self.dirty = true;
+        self.dirty.fill(true);
+        self.monitor.refresh();
         self.feeds.refresh()
+    }
+    pub fn resume(&mut self) {
+        self.dirty.fill(true);
+        self.monitor.refresh();
+        self.feeds.resume();
     }
     pub fn city(&mut self) {
         if let Some(name) = dialogs::input(self.owner, "搜索城市", "") {
@@ -549,7 +590,7 @@ impl Panels {
             Some(8) => self.city(),
             _ => {}
         }
-        self.refresh()
+        self.dirty.fill(true);
     }
 
     pub fn owns(&self, h: HWND) -> bool {
@@ -575,7 +616,7 @@ impl Panels {
         if let Some((id, p, r)) = self.drag {
             if unsafe { GetCapture() } != h || id != i {
                 self.drag = None;
-                self.dirty = true;
+                self.dirty[id] = true;
                 return;
             }
             let dx = msg.pt.x - p.x;
@@ -599,7 +640,7 @@ impl Panels {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
-                self.dirty = true;
+                self.dirty[i] = true;
                 if moving {
                     let top = if s.flag("ReplaceTaskbar") { 32 } else { 0 };
                     let snap = |v: i32| ((v as f32 / scale / 12.).round() as i32 * 12).max(8);
@@ -646,7 +687,7 @@ impl Panels {
             } else {
                 self.expanded = !self.expanded
             }
-            self.dirty = true;
+            self.dirty[ISLAND] = true;
         } else if right && i == 1 && y >= 38 {
             if let Some(path) = row(y, 38, 27).and_then(|idx| self.feeds.folders.get(idx)) {
                 match choose(h, ["打开文件夹", "复制路径", "小组件设置…"]) {
@@ -721,27 +762,80 @@ impl Drop for Panels {
 mod tests {
     use super::*;
     #[test]
-    fn small_screen_moves_third_chat_to_next_column() {
-        let screen = Screen {
+    fn ai_updates_leave_unrelated_widgets_clean_and_preserve_pending_draws() {
+        let old = ai::Update::default();
+        let mut new = old.clone();
+        let mut dirty = [false; 7];
+        new.conversations[0].push(ai::Chat::default());
+        mark_ai_changes(&mut dirty, &old, &new, false);
+        assert_eq!(dirty, [false, false, false, false, false, true, false]);
+        new.running = 1;
+        mark_ai_changes(&mut dirty, &old, &new, false);
+        assert!(dirty[ISLAND]);
+        dirty.fill(false);
+        mark_ai_changes(&mut dirty, &new, &new, true);
+        assert_eq!(dirty, [false, false, false, false, false, false, true]);
+        new.available[0] = true;
+        mark_ai_changes(&mut dirty, &old, &new, false);
+        assert_eq!(dirty, [true; 7]);
+    }
+    fn screen(width: i32, height: i32, dpi: u32) -> Screen {
+        Screen {
             work: RECT {
                 left: 0,
                 top: 0,
-                right: 1280,
-                bottom: 720,
+                right: width,
+                bottom: height,
             },
-            width: 1280,
-            dpi: 96,
+            width,
+            dpi,
             preview: false,
             fullscreen: false,
-        };
-        let placements: Vec<_> = (3..6)
-            .map(|i| place(i, &json!({}), &screen, 1., true, &[true; 3]))
-            .collect();
-        for (i, (x, y)) in placements.iter().enumerate() {
-            for (x2, y2) in &placements[i + 1..] {
-                assert!((x2 - x).abs() >= 446 || (y2 - y).abs() >= 224);
+        }
+    }
+    #[test]
+    fn default_chats_fit_short_wide_and_scaled_work_areas() {
+        for work in [
+            screen(1280, 720, 96),
+            screen(1280, 680, 96),
+            screen(1280, 672, 96),
+            screen(1536, 672, 96),
+            screen(2304, 1008, 144),
+            screen(1366, 672, 96),
+            screen(1920, 1080, 96),
+        ] {
+            let scale = work.dpi as f32 / 96.;
+            let px = |n: i32| (n as f32 * scale).round() as i32;
+            let positions = [3, 4, 5].map(|i| place(i, &json!({}), &work, scale, true, &[true; 3]));
+            for (i, &(x, y)) in positions.iter().enumerate() {
+                assert!(x >= 0 && x + px(446) <= work.work.right);
+                assert!(y >= px(32) && y + px(224) <= work.work.bottom);
+                for &(other_x, other_y) in &positions[i + 1..] {
+                    assert!((other_x - x).abs() >= px(446) || (other_y - y).abs() >= px(224));
+                }
+            }
+            let (_, upper_y) = place(1, &json!({}), &work, scale, true, &[true; 3]);
+            assert!(positions.iter().all(|&(_, y)| y >= upper_y + px(184)));
+            if work.work.bottom == px(672) && work.width >= px(1366) {
+                assert!(positions.iter().all(|&(_, y)| y == px(258)));
             }
         }
+    }
+    #[test]
+    fn chats_keep_normal_and_custom_positions_and_skip_hidden_clients() {
+        let normal = screen(1920, 1080, 96);
+        assert_eq!(
+            place(5, &json!({}), &normal, 1., true, &[true; 3]),
+            (28, 734)
+        );
+        let small = screen(1536, 672, 96);
+        let custom = json!({"Widgets":{"orca":{"Left":67,"Top":175}}});
+        assert_eq!(place(5, &custom, &small, 1., true, &[true; 3]), (67, 207));
+        let hidden = json!({"Widgets":{"codex":{"Visible":false}}});
+        assert_eq!(
+            place(5, &hidden, &small, 1., true, &[true, true, false]),
+            (28, 258)
+        );
     }
     #[test]
     fn rows_exclude_headers() {

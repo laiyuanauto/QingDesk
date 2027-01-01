@@ -79,6 +79,8 @@ fn field(row: &IWbemClassObject, name: PCWSTR) -> Option<String> {
 fn sensor() -> Option<String> {
     const RPC_C_AUTHN_WINNT: u32 = 10;
     const RPC_C_AUTHZ_NONE: u32 = 0;
+    // Limit the entire enumeration. Synchronous COM calls still run on a single worker.
+    let deadline = Instant::now() + Duration::from_secs(2);
     unsafe {
         let locator: IWbemLocator =
             CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -90,6 +92,9 @@ fn sensor() -> Option<String> {
             r"ROOT\CIMV2",
         ] {
             let thermal = zone.ends_with("CIMV2");
+            if Instant::now() >= deadline || (thermal && best.0 >= 2) {
+                break;
+            }
             let Ok(service) = locator.ConnectServer(
                 &BSTR::from(zone),
                 &empty,
@@ -120,6 +125,9 @@ fn sensor() -> Option<String> {
             } else {
                 "SELECT Identifier,Name,Value FROM Sensor WHERE SensorType='Temperature'"
             };
+            if Instant::now() >= deadline {
+                break;
+            }
             let Ok(rows) = service.ExecQuery(
                 &BSTR::from("WQL"),
                 &BSTR::from(query),
@@ -131,7 +139,11 @@ fn sensor() -> Option<String> {
             for _ in 0..100 {
                 let mut row = [None];
                 let mut n = 0;
-                if rows.Next(500, &mut row, &mut n).is_err() || n == 0 {
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(500) as i32;
+                if wait == 0 || rows.Next(wait, &mut row, &mut n).is_err() || n == 0 {
                     break;
                 }
                 let Some(r) = row[0].take() else { break };
@@ -322,6 +334,9 @@ enum Data {
 }
 const RETRY: Duration = Duration::from_secs(20);
 const WEATHER_INTERVAL: Duration = Duration::from_secs(900);
+const SENSOR_INTERVAL: Duration = Duration::from_secs(30);
+const SENSOR_RETRY: Duration = Duration::from_secs(60);
+const SENSOR_MAX_RETRY: Duration = Duration::from_secs(900);
 pub struct Feeds {
     pub cpu: Vec<u32>,
     pub ram: u32,
@@ -335,6 +350,7 @@ pub struct Feeds {
     last: Option<(u64, u64)>,
     due: [Instant; 3],
     weather_retry: Duration,
+    sensor_retry: Duration,
     active: [bool; 4],
     sample: Instant,
 }
@@ -365,12 +381,24 @@ impl Feeds {
             last: times(),
             due: [Instant::now(); 3],
             weather_retry: RETRY,
+            sensor_retry: SENSOR_RETRY,
             active: [false; 4],
             sample: Instant::now(),
         }
     }
     pub fn refresh(&mut self) {
-        self.due = [Instant::now(); 3];
+        self.sample = Instant::now();
+        self.due = [self.sample; 3];
+        self.sensor_retry = SENSOR_RETRY;
+        self.weather_retry = RETRY;
+    }
+    pub fn resume(&mut self) {
+        self.last = times();
+        self.refresh();
+    }
+    pub fn reset_weather(&mut self) {
+        self.weather = Value::Null;
+        self.due[2] = Instant::now();
         self.weather_retry = RETRY;
     }
     fn spawn(&mut self, i: usize, job: impl FnOnce() -> Data + Send + 'static) {
@@ -396,30 +424,42 @@ impl Feeds {
     pub fn find(&mut self, name: String) {
         self.spawn(3, move || Data::Cities(search(&name)))
     }
-    pub fn tick(&mut self, config: &Value) -> bool {
+    // The first three windows in panels::KEYS are weather, recent folders and hardware.
+    pub fn tick(&mut self, config: &Value) -> [bool; 3] {
         let now = Instant::now();
-        let mut changed = false;
+        let mut changed = [false; 3];
         let city = city(config);
         let current_city =
             |w: &Value| w["City"] == city.0 && w["Latitude"] == city.1 && w["Longitude"] == city.2;
-        if !current_city(&self.weather) {
-            self.weather = Value::Null
+        if !self.weather.is_null() && !current_city(&self.weather) {
+            self.reset_weather();
+            changed[0] = true;
         }
         while let Ok(data) = self.rx.try_recv() {
-            changed = true;
             match data {
                 Data::Recent(paths) => {
                     self.active[0] = false;
+                    changed[1] |= self.folders != paths;
                     self.folders = paths
                 }
-                Data::Temp(t) => {
+                Data::Temp(Some(t)) => {
                     self.active[1] = false;
-                    self.temp = t
+                    self.due[1] = now + SENSOR_INTERVAL;
+                    self.sensor_retry = SENSOR_RETRY;
+                    changed[2] |= self.temp.as_ref() != Some(&t);
+                    self.temp = Some(t);
+                }
+                Data::Temp(None) | Data::Failed(1) => {
+                    self.active[1] = false;
+                    self.due[1] = now + self.sensor_retry;
+                    self.sensor_retry = (self.sensor_retry * 2).min(SENSOR_MAX_RETRY);
+                    changed[2] |= self.temp.take().is_some();
                 }
                 Data::Weather(Some(w)) => {
                     self.active[2] = false;
                     self.weather_retry = RETRY;
                     if current_city(&w) {
+                        changed[0] |= self.weather != w;
                         self.weather = w
                     } else {
                         self.due[2] = now;
@@ -451,16 +491,16 @@ impl Feeds {
         }
         if now >= self.due[1] && on("hardware") && !self.active[1] {
             self.spawn(1, || Data::Temp(sensor()));
-            self.due[1] = now + Duration::from_secs(if self.temp.is_some() { 10 } else { 60 })
         }
         if now >= self.due[2] && on("weather") && !self.active[2] {
             self.spawn(2, move || Data::Weather(weather(city)));
             self.due[2] = now + WEATHER_INTERVAL
         }
         if now >= self.sample && on("hardware") {
-            self.sample = now + Duration::from_millis(800);
+            self.sample = now + Duration::from_millis(1800);
             let curr = times();
             if let Some(n) = self.last.zip(curr).and_then(|(a, b)| usage(a, b)) {
+                changed[2] |= self.cpu.len() < 30 || self.cpu.iter().any(|&v| v != n);
                 if self.cpu.len() >= 30 {
                     self.cpu.remove(0);
                 }
@@ -472,14 +512,15 @@ impl Feeds {
                 ..Default::default()
             };
             if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() {
-                self.ram = m.dwMemoryLoad;
-                self.ram_used = format!(
+                let used = format!(
                     "{:.1} / {:.1} GB",
                     (m.ullTotalPhys - m.ullAvailPhys) as f64 / 1073741824.,
                     m.ullTotalPhys as f64 / 1073741824.
                 );
+                changed[2] |= self.ram != m.dwMemoryLoad || self.ram_used != used;
+                self.ram = m.dwMemoryLoad;
+                self.ram_used = used;
             }
-            changed = true;
         }
         changed
     }
@@ -490,6 +531,54 @@ mod tests {
     use super::*;
     fn offline() -> Value {
         json!({"Widgets":{"hardware":{"Visible":false},"weather":{"Visible":false},"recentFolders":{"Visible":false}}})
+    }
+    #[test]
+    fn each_feed_invalidates_only_its_own_widget_on_change() {
+        let config = offline();
+        let mut feeds = Feeds::with_weather(Value::Null);
+        let (name, lat, lon) = city(&config);
+        let weather = json!({"City":name,"Latitude":lat,"Longitude":lon});
+        for i in 0..2 {
+            feeds.tx.send(Data::Temp(Some("40°C".into()))).unwrap();
+            assert_eq!(feeds.tick(&config), [false, false, i == 0]);
+            feeds.tx.send(Data::Recent(vec!["test".into()])).unwrap();
+            assert_eq!(feeds.tick(&config), [false, i == 0, false]);
+            feeds.tx.send(Data::Weather(Some(weather.clone()))).unwrap();
+            assert_eq!(feeds.tick(&config), [i == 0, false, false]);
+        }
+        let previous = feeds.due;
+        feeds.reset_weather();
+        assert_eq!(previous[..2], feeds.due[..2]);
+    }
+    #[test]
+    fn missing_sensor_backs_off_until_success_or_resume() {
+        let config = offline();
+        let mut feeds = Feeds::with_weather(Value::Null);
+        for seconds in [60, 120, 240, 480, 900, 900] {
+            let now = Instant::now();
+            feeds.active[1] = true;
+            feeds.tx.send(Data::Temp(None)).unwrap();
+            assert_eq!(feeds.tick(&config), [false; 3]);
+            assert!(!feeds.active[1]);
+            let interval = Duration::from_secs(seconds);
+            assert!(feeds.due[1] >= now + interval);
+            assert!(feeds.due[1] <= Instant::now() + interval);
+        }
+        let now = Instant::now();
+        feeds.tx.send(Data::Temp(Some("40°C".into()))).unwrap();
+        assert_eq!(feeds.tick(&config), [false, false, true]);
+        assert!(feeds.due[1] >= now + SENSOR_INTERVAL);
+        assert!(feeds.due[1] <= Instant::now() + SENSOR_INTERVAL);
+        assert_eq!(feeds.sensor_retry, SENSOR_RETRY);
+        feeds.tx.send(Data::Failed(1)).unwrap();
+        assert_eq!(feeds.tick(&config), [false, false, true]);
+        assert_eq!(feeds.sensor_retry, SENSOR_RETRY * 2);
+        feeds.active[1] = true;
+        feeds.resume();
+        assert!(feeds.active[1]);
+        assert!(feeds.due.iter().all(|due| *due <= Instant::now()));
+        assert_eq!(feeds.sensor_retry, SENSOR_RETRY);
+        assert_eq!(feeds.tick(&config), [false; 3]);
     }
     #[test]
     fn weather_retries_early_until_success_and_drops_old_city() {

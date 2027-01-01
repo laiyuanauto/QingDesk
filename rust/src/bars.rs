@@ -15,6 +15,7 @@ use windows::{
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum Action {
+    Refresh,
     Menu,
     Top,
     Tray,
@@ -87,13 +88,15 @@ pub fn top(
     {
         c.rect(14 + i as i32 % 2 * 8, 9 + i as i32 / 2 * 8, 7, 7, 2, col);
     }
-    c.text(32, 0, 76, 32, "清桌 Rust", 13, INK);
-    hits.add(0, 110, Action::Menu);
+    c.text(28, 0, 44, 32, "清桌", 13, INK);
+    let mut left = 72;
+    hits.add(0, left, Action::Menu);
     if width >= 460 {
-        c.text(110, 0, 48, 32, "桌面", 13, INK);
-        c.text(158, 0, 48, 32, "截图", 13, INK);
-        hits.add(110, 48, Action::Desktop);
-        hits.add(158, 48, Action::Capture);
+        for (label, action) in [("桌面", Action::Desktop), ("截图", Action::Capture)] {
+            c.text(left, 0, 48, 32, label, 13, INK);
+            hits.add(left, 48, action);
+            left += 48;
+        }
     }
     end -= 55;
     c.text(end, 0, 55, 32, &s.clock, 13, INK);
@@ -121,7 +124,7 @@ pub fn top(
         end -= 38;
         c.text(end, 0, 38, 32, &s.language, 12, INK);
         hits.add(end, 38, Action::Win(0x20));
-        if !preview && end > if width >= 460 { 236 } else { 140 } {
+        if !preview && end > left + 30 {
             end -= 28;
             c.glyph(
                 end,
