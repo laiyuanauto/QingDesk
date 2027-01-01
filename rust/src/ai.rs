@@ -1,5 +1,6 @@
-//! Read-only, local AI activity and optional Windows QQ Music integration.
+//! Local AI activity, account usage and optional Windows QQ Music integration.
 mod activity;
+mod agy;
 mod chats;
 mod music;
 mod quota;
@@ -9,7 +10,11 @@ use activity::Notifications;
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, Utc};
 use std::{
     path::PathBuf,
-    sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
+        Arc,
+    },
     thread,
     time::Duration,
 };
@@ -41,6 +46,7 @@ pub struct Update {
 
 pub struct Monitor {
     data: Receiver<(Update, Vec<String>)>,
+    island: Arc<AtomicBool>,
     refresh: SyncSender<()>,
     commands: SyncSender<Option<i32>>,
     tracks: Receiver<music::Playback>,
@@ -55,14 +61,17 @@ impl Monitor {
         let (refresh, requests) = sync_channel(1);
         let (commands, control) = sync_channel(1);
         let (music, tracks) = sync_channel(1);
+        let island = Arc::new(AtomicBool::new(false));
+        let enabled = island.clone();
         let _ = thread::Builder::new()
             .name("qingdesk-ai".into())
-            .spawn(move || worker(send, requests));
+            .spawn(move || worker(send, requests, enabled));
         let _ = thread::Builder::new()
             .name("qingdesk-music".into())
             .spawn(move || music::worker(control, music));
         Self {
             data,
+            island,
             refresh,
             commands,
             tracks,
@@ -76,7 +85,8 @@ impl Monitor {
         let _ = self.refresh.try_send(());
         let _ = self.commands.try_send(None);
     }
-    pub fn poll(&mut self) -> Option<Update> {
+    pub fn poll(&mut self, show_island: bool) -> Option<Update> {
+        self.island.store(show_island, Ordering::Relaxed);
         let mut changed = false;
         if let Ok((update, recent)) = self.data.try_recv() {
             self.last = update;
@@ -251,7 +261,11 @@ pub fn open_folder(chat: &Chat) -> bool {
         .is_some_and(crate::shell::launch)
 }
 
-fn worker(send: SyncSender<(Update, Vec<String>)>, requests: Receiver<()>) {
+fn worker(
+    send: SyncSender<(Update, Vec<String>)>,
+    requests: Receiver<()>,
+    island: Arc<AtomicBool>,
+) {
     let profile = folder("USERPROFILE");
     let orca = folder("APPDATA").map(|p| p.join("orca"));
     let configured = match std::env::var_os("CODEX_HOME") {
@@ -269,6 +283,7 @@ fn worker(send: SyncSender<(Update, Vec<String>)>, requests: Receiver<()>) {
     let mut codex_cache = chats::Cache::default();
     let mut ag_cache = chats::Cache::default();
     let mut quota_cache = quota::Cache::default();
+    let mut gemini = quota::Gemini::default();
     let mut notifications = Notifications::default();
     let mut quota = Vec::new();
     let mut next_quota = 0;
@@ -319,7 +334,8 @@ fn worker(send: SyncSender<(Update, Vec<String>)>, requests: Receiver<()>) {
             quota = quota_cache.read(orca.as_deref(), codex, now, force);
             next_quota = now + 20_000;
         }
-        let (weekly, details) = quota::display(&quota, now);
+        let live = gemini.poll(island.load(Ordering::Relaxed), force, now);
+        let (weekly, details) = quota::display(&quota, live, now);
         let recent = turns
             .iter()
             .take(3)
@@ -375,6 +391,7 @@ mod tests {
         let (music, tracks) = sync_channel(1);
         let mut monitor = Monitor {
             data,
+            island: Arc::default(),
             refresh,
             commands,
             tracks,
@@ -386,7 +403,8 @@ mod tests {
         monitor.refresh();
         assert_eq!(requests.try_iter().count(), 1);
         assert_eq!(control.try_recv(), Ok(None));
-        assert!(monitor.poll().is_none());
+        assert!(monitor.poll(false).is_none());
+        assert!(!monitor.island.load(Ordering::Relaxed));
         send.send((
             Update {
                 finished: vec!["done".into()],
@@ -395,9 +413,10 @@ mod tests {
             vec![],
         ))
         .unwrap();
-        assert_eq!(monitor.poll().unwrap().finished.len(), 1);
+        assert_eq!(monitor.poll(true).unwrap().finished.len(), 1);
+        assert!(monitor.island.load(Ordering::Relaxed));
         music.send(music::Playback::default()).unwrap();
-        assert!(monitor.poll().unwrap().finished.is_empty());
+        assert!(monitor.poll(true).unwrap().finished.is_empty());
         assert!(!monitor.music_command(0));
     }
 }

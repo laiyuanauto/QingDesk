@@ -628,7 +628,7 @@ mod tests {
         assert!(s.read_only && !s.flag("ReplaceTaskbar") && !s.flag("HideDesktopIconsOnStart"));
     }
     #[test]
-    fn invalid_legacy_config_does_not_lock_rust_or_touch_wpf() {
+    fn invalid_legacy_config_stays_intact_and_does_not_lock_startup() {
         let root = std::env::temp_dir().join(format!("qingdesk-legacy-{}", std::process::id()));
         let old = root.join("QingDesk").join("config.json");
         let dir = root.join("QingDesk-Rust");

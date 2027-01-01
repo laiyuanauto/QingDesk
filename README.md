@@ -1,76 +1,47 @@
 # 清桌 · QingDesk
 
-清桌是一款 Windows 桌面助手。常用应用放在底部 Dock，其余图标收进抽屉。需要看 AI 任务进度时，点一下屏幕上方的灵动岛。
+清桌是一款 Windows 桌面助手。你可以用底部 Dock 启动和切换应用，在桌面画个圈打开常用工具，抬头看一眼灵动岛就知道 AI 任务是否完成。
 
-**[下载 Rust v0.2.2 · Windows x64](https://github.com/laiyuanauto/QingDesk/releases/download/rust-v0.2.2/QingDesk-Rust-v0.2.2-win-x64-portable.zip)** · [WPF v1.2.2](https://github.com/laiyuanauto/QingDesk/releases/tag/v1.2.2) · [查看所有版本](https://github.com/laiyuanauto/QingDesk/releases) · [MIT 许可证](LICENSE)
+**[下载 v0.2.5 · Windows x64 便携版](https://github.com/laiyuanauto/QingDesk/releases/download/rust-v0.2.5/QingDesk-Rust-v0.2.5-win-x64-portable.zip)** · [更新说明与截图](https://github.com/laiyuanauto/QingDesk/releases/tag/rust-v0.2.5) · [使用手册](rust/README.md) · [MIT 许可证](LICENSE)
 
-## 使用 Rust 原生版
+![清桌全景，顶部是系统栏和灵动岛，两侧是桌面小组件，底部是 Dock](docs/images/desktop.jpg)
 
-解压后运行 `QingDesk-Rust.exe`，无需安装 .NET。若 WPF 版仍在运行，Rust 版会进入预览模式。要完整切换，请先从托盘退出 WPF 版，再启动 Rust 版。首次独立启动会导入旧版设置，之后两个版本分别保存配置。
+*图为 Windows 实机截图。为保护隐私，灵动岛和小组件使用示例数据。*
 
-Rust 版提供可配置的 Dock、运行中应用区、桌面抽屉、系统顶栏、AI 灵动岛、小组件、手势圆环和 `Alt + A` 区域截图。可在菜单中开启任务栏替代模式。
+## 开始使用
 
-v0.2.2 把运行窗口扫描移到后台，减少重复读取对话记录。若清桌持续无响应，守护进程会尝试恢复清桌隐藏的 Windows 任务栏和桌面图标。
+1. 解压到固定目录，双击 `QingDesk-Rust.exe`。如果已安装旧版，请先从清桌菜单正常退出，再替换程序。
+2. 把应用、文件或文件夹拖进 Dock 固定。右键图标可移动、改名或更换图标。蓝色的「运行中」区域用于切换已打开的窗口。
+3. 右键 Dock 空白处打开主菜单，按需启用系统顶栏、任务栏替代、桌面图标收纳和开机启动。按 `Alt + A` 可框选截图并复制到剪贴板。
 
-[使用、恢复与构建说明](rust/README.md) · [Rust 源码](rust/) · [版本说明与 SHA-256 校验值](https://github.com/laiyuanauto/QingDesk/releases/tag/rust-v0.2.2)
+![清桌 Dock 的固定应用、运行中窗口、桌面抽屉和设置](docs/images/dock.png)
 
-## 使用 WPF 版
+## 右键画圆，打开快捷工具
 
-<p align="center">
-  <img src="docs/images/island-compact.png" width="370" alt="灵动岛收起时显示周额度与运行中的任务数量">
-</p>
+在桌面按住右键画圆，松开后显示 8 个快捷图标。单击打开，右键配置，拖动交换位置。半透明乳白色圆环的中心完全透明，可以直接点击下方窗口。
 
-<details>
-<summary>展开查看额度明细与任务列表（模拟数据）</summary>
+<p align="center"><img src="docs/images/ring.png" width="360" alt="乳白色快捷圆环，中心可以透出桌面壁纸"></p>
 
-<img src="docs/images/island-expanded.png" width="458" alt="展开灵动岛可查看各周期剩余额度、重置时间和最近任务">
+## AI 任务和额度
 
-</details>
+灵动岛收起时显示 Codex 和 Gemini 的剩余周额度及运行中的任务数。单击展开可查看 5 小时额度、重置时间、近期任务和可用的音乐播放控件。任务完成时可弹出提醒。
 
-1. 在 Windows 10 1809 或更新版本、Windows 11 的 x64 电脑上，从 [WPF v1.2.2 发布页](https://github.com/laiyuanauto/QingDesk/releases/tag/v1.2.2) 下载便携压缩包。
-2. 将压缩包解压到固定目录，运行 `QingDesk.exe`。便携版包含 .NET 运行时。
-3. 清桌默认隐藏系统桌面图标，文件仍在原位置。点 Dock 上的四格图标打开抽屉，右键 Dock 选择「配置 Dock 图标…」即可更换图标、增删或排序。
-4. 右键系统托盘里的清桌图标，可以切换天气城市、管理小组件、开启登录自启或退出。
+<p align="center"><img src="docs/images/weekly.png" width="402" alt="收起的灵动岛只显示周额度与任务数"></p>
+<p align="center"><img src="docs/images/island.png" width="480" alt="展开查看短期额度、重置时间、任务记录与音乐控制"></p>
 
-**如何恢复桌面图标？** 在托盘菜单选择「恢复显示系统桌面图标」。如果应用意外退出，也可以右键 Windows 桌面，勾选「查看 → 显示桌面图标」。
+Antigravity、Codex 和 Orca 的最近对话可分别放在桌面上。未安装相应客户端时，对话组件自动隐藏，其他桌面功能仍可使用。启用灵动岛后，清桌会通过本机已登录的 Antigravity 客户端联网查询 Gemini 额度。详见[配置与隐私](rust/README.md#配置与隐私)。
 
-## 功能
+## 退出与恢复
 
-| 入口 | 操作 |
-| --- | --- |
-| 灵动岛 | 收起时只显示可用的 Codex 和 Gemini 周剩余额度。点击展开查看 5 小时额度、最近任务和任务状态。可在托盘开关 AI 任务结束提醒。 |
-| 对话小组件 | 查看 Orca、Codex 和 Antigravity 的最近对话。缺少对应客户端时，仍能使用 Dock 和手势。 |
-| 桌面手势 | 默认在桌面按住鼠标右键画圆，松开呼出 8 槽快捷面板。在「鼠标手势 → 手势与圆环设置…」中可以自定义动作。 |
-| 桌面小组件 | 查看最近文件夹、天气、CPU 和内存占用。温度读数取决于系统提供的传感器或正在运行的硬件监控软件。 |
-| 音乐 | 当 Windows 媒体会话提供 QQ 音乐的播放信息时，灵动岛可以显示曲目。无需安装 QQ 音乐。 |
+从主菜单正常退出，清桌会恢复由它隐藏的系统任务栏和桌面图标。若已启用任务栏替代且快捷键注册成功，可按 `Ctrl + Alt + Shift + T` 恢复系统任务栏。[查看守护进程和恢复说明](rust/README.md#性能与恢复)
 
-## 数据与隐私
+## 从源码构建
 
-- 配置保存在 `%LOCALAPPDATA%\QingDesk`。首次启用内置手势时，清桌会尝试从旧版 GestureFlow 的本地目录导入设置。
-- 对话、任务和额度来自本机客户端的数据库、会话记录及用量缓存。显示结果取决于客户端版本和数据时效。共享屏幕时，请留意桌面上可能显示的对话标题和文件夹名。
-- 天气组件通过 [Open-Meteo](https://open-meteo.com/) 查询所选城市的天气。搜索城市时会发送搜索词，获取预报时会发送城市坐标。初始城市为北京，可在托盘中更改。
-
-## 从源码构建 WPF 版
-
-在 Windows 上安装 .NET 10 SDK，在仓库根目录运行 PowerShell。
+使用 Rust、Win32 和 GDI+ 开发。安装 Rust MSVC 工具链、MSVC 链接器和 Windows SDK 后，在仓库根目录运行以下命令。
 
 ```powershell
-dotnet build QingDesk.sln -c Release
-$env:QINGDESK_TEST_OFFLINE = "1"
-dotnet test QingDesk.sln -c Release --no-build --no-restore
+cargo build --release --locked --manifest-path rust/Cargo.toml
+cargo test --release --locked --manifest-path rust/Cargo.toml
 ```
 
-解决方案包含清桌和 GestureFlow 两组自检。`QINGDESK_TEST_OFFLINE=1` 会跳过对当前用户桌面和本机 AI 客户端数据的检查。
-
-生成 Windows x64 自包含单文件版的命令如下。
-
-```powershell
-dotnet publish src\QingDesk\QingDesk.csproj -c Release -r win-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-  -p:EnableCompressionInSingleFile=true -p:DebugType=None -p:DebugSymbols=false `
-  -o .\publish\QingDesk-win-x64
-```
-
-## 许可证
-
-清桌采用 [MIT 许可证](LICENSE)，允许使用、修改、分发和商用。复制或分发本软件或其重要部分时，请保留版权声明和许可声明。第三方依赖遵循各自的许可证。
+生成的程序位于 `rust\target\release\qingdesk-rust.exe`。[查看源码](rust/) · [所有版本](https://github.com/laiyuanauto/QingDesk/releases)

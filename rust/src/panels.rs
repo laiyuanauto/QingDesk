@@ -215,7 +215,7 @@ impl Panels {
         for (dirty, updated) in self.dirty.iter_mut().zip(self.feeds.tick(&s.data)) {
             *dirty |= updated;
         }
-        let fresh = self.monitor.poll();
+        let fresh = self.monitor.poll(s.flag("ShowIsland"));
         if let Some(m) = fresh {
             if !m.finished.is_empty() && s.flag("NotifyAiFinished") {
                 let text = m.finished.join("  ·  ");

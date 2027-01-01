@@ -9,8 +9,8 @@ use windows::{
     core::{w, Owned, BOOL, HRESULT, PWSTR},
     Win32::{
         Foundation::{
-            CO_E_OBJNOTCONNECTED, HWND, LPARAM, RPC_E_DISCONNECTED, RPC_E_SERVER_DIED,
-            RPC_E_SERVER_DIED_DNE,
+            GetLastError, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, HWND, LPARAM,
+            RPC_E_DISCONNECTED, RPC_E_SERVER_DIED, RPC_E_SERVER_DIED_DNE, WIN32_ERROR, WPARAM,
         },
         Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
         System::{
@@ -361,6 +361,42 @@ fn group_tasks(
     groups
 }
 
+fn system_command(mode: SHOW_WINDOW_CMD, error: WIN32_ERROR) -> Option<u32> {
+    match (mode, error) {
+        (SW_RESTORE, ERROR_ACCESS_DENIED) => Some(SC_RESTORE),
+        (SW_MINIMIZE, ERROR_ACCESS_DENIED) => Some(SC_MINIMIZE),
+        _ => None,
+    }
+}
+
+fn change_window_state(hwnd: HWND, pid: u32, mode: SHOW_WINDOW_CMD) -> bool {
+    unsafe {
+        if ShowWindowAsync(hwnd, mode).as_bool() {
+            return true;
+        }
+        // An elevated window may still accept its standard system menu command.
+        let Some(command) = system_command(mode, GetLastError()) else {
+            return false;
+        };
+        let mut current = 0;
+        if GetWindowThreadProcessId(hwnd, Some(&mut current)) == 0 || current != pid {
+            return false;
+        }
+        if PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(command as usize),
+            LPARAM(0),
+        )
+        .is_err()
+        {
+            crate::warn("Windows 未接受窗口操作。请尝试用 Alt+Tab 切换到该应用。");
+            return false;
+        }
+        true
+    }
+}
+
 pub fn select(task: &Task) {
     let mut hwnd = HWND(task.hwnd as _);
     let Some((pid, _)) = candidate(hwnd) else {
@@ -372,11 +408,11 @@ pub fn select(task: &Task) {
     }
     unsafe {
         if IsIconic(hwnd).as_bool() {
-            if !ShowWindowAsync(hwnd, SW_RESTORE).as_bool() {
+            if !change_window_state(hwnd, pid, SW_RESTORE) {
                 return;
             }
         } else if GetForegroundWindow() == hwnd {
-            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+            change_window_state(hwnd, pid, SW_MINIMIZE);
             return;
         }
         if !IsWindowEnabled(hwnd).as_bool() {
@@ -391,6 +427,26 @@ pub fn select(task: &Task) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_retry_denied_restore_and_minimize_as_system_commands() {
+        assert_eq!(
+            system_command(SW_RESTORE, ERROR_ACCESS_DENIED),
+            Some(SC_RESTORE)
+        );
+        assert_eq!(
+            system_command(SW_MINIMIZE, ERROR_ACCESS_DENIED),
+            Some(SC_MINIMIZE)
+        );
+        assert_eq!(system_command(SW_HIDE, ERROR_ACCESS_DENIED), None);
+        assert_eq!(
+            system_command(
+                SW_RESTORE,
+                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE
+            ),
+            None
+        );
+    }
+
     #[test]
     fn only_discard_desktop_proxy_on_rpc_failure() {
         assert!(disconnected(RPC_E_DISCONNECTED));

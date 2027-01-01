@@ -1,5 +1,5 @@
 fn main() {
-    let icon = "../src/QingDesk/Assets/QingDesk.ico";
+    let icon = "assets/QingDesk.ico";
     println!("cargo:rerun-if-changed={icon}");
     winresource::WindowsResource::new()
         .set_icon(icon)

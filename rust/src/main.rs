@@ -353,10 +353,10 @@ unsafe fn run() -> Result<(), String> {
     if GetLastError() == ERROR_ALREADY_EXISTS {
         return Ok(());
     }
-    let wpf = CreateMutexW(None, false, w!("QingDesk_SingleInstance_Mutex_v1"))
+    let legacy = CreateMutexW(None, false, w!("QingDesk_SingleInstance_Mutex_v1"))
         .map_err(|e| e.to_string())?;
     let preview = GetLastError() == ERROR_ALREADY_EXISTS;
-    let _desktop_lock = Owned::new(wpf);
+    let _desktop_lock = Owned::new(legacy);
     let _graphics = paint::Graphics::init()?;
     let (dock, top) = create().map_err(|e| e.to_string())?;
     if SetTimer(Some(dock), 1, 950, None) == 0 {

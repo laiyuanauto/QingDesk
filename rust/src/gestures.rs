@@ -152,6 +152,7 @@ impl Gestures {
 impl Drop for Ui {
     fn drop(&mut self) {
         self.listener = None;
+        self.ring.hide();
         self.ring.registration = None;
         for window in [self.ring.hwnd, self.trail] {
             if !window.is_invalid() {

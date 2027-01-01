@@ -1,16 +1,10 @@
-# .NET and IDE output
-[Bb]in/
-[Oo]bj/
+# Build and IDE output
 .vs/
 .idea/
 .vscode/
 *.user
 *.suo
-*.rsuser
-*_wpftmp*
-TestResults/
 *.pdb
-*.binlog
 *.dmp
 
 # Local packages and review material

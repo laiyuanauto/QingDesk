@@ -8,6 +8,8 @@ use std::{
     io::{Read, Seek, SeekFrom},
     os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 const WEEK: i64 = 10_080;
@@ -21,20 +23,22 @@ pub(super) struct Quota {
     minutes: i64,
     used: f64,
     at: i64,
-    reset: i64,
+    reset: Option<i64>,
 }
 impl Quota {
     fn valid(&self, now: i64) -> bool {
         matches!(self.minutes, WEEK | FIVE_HOURS)
             && (0.0..=100.0).contains(&self.used)
             && (now - 7 * DAY..=now + 60_000).contains(&self.at)
-            && self.reset > self.at
-            && self.reset <= self.at + 8 * DAY
+            && match self.reset {
+                Some(reset) => reset > self.at && reset <= self.at + 8 * DAY,
+                None => self.provider == "Gemini" && self.used == 0.0,
+            }
     }
     fn current(&self, now: i64) -> bool {
         self.at <= now + 60_000
             && now - self.at < (self.minutes * 60_000).min(DAY)
-            && self.reset > now
+            && self.reset.is_none_or(|reset| reset > now)
     }
 }
 
@@ -58,11 +62,91 @@ fn orca_rows(data: &Value, now: i64) -> Vec<Quota> {
                 minutes: row["windowMinutes"].as_i64()?,
                 used: point[1].as_f64()?,
                 at: point[0].as_i64()?.checked_mul(1000)?,
-                reset: point[2].as_i64()?.checked_mul(1000)?,
+                reset: Some(point[2].as_i64()?.checked_mul(1000)?),
             };
             q.valid(now).then_some(q)
         })
         .collect()
+}
+
+fn gemini_rows(data: &Value, now: i64) -> Vec<Quota> {
+    if data["status"] != "SUCCESS" {
+        return vec![];
+    }
+    let Some(groups) = data["command"]["data"]["groups"].as_array() else {
+        return vec![];
+    };
+    groups
+        .iter()
+        .filter_map(|group| group["buckets"].as_array())
+        .flatten()
+        .filter_map(|bucket| {
+            // Third-party models have the same windows, but different bucket IDs.
+            let minutes = match (bucket["id"].as_str()?, bucket["window"].as_str()?) {
+                ("gemini-weekly", "weekly") => WEEK,
+                ("gemini-5h", "5h") => FIVE_HOURS,
+                _ => return None,
+            };
+            let remaining = bucket["remaining_fraction"].as_f64()?;
+            if !(0.0..=1.0).contains(&remaining) {
+                return None;
+            }
+            let reset = match &bucket["reset_time"] {
+                Value::String(s) => Some(iso_ms(s)),
+                Value::Null if remaining == 1.0 => None,
+                _ => return None,
+            };
+            let q = Quota {
+                provider: "Gemini",
+                minutes,
+                used: (1.0 - remaining) * 100.0,
+                at: now,
+                reset,
+            };
+            q.valid(now).then_some(q)
+        })
+        .collect()
+}
+
+#[derive(Default)]
+pub(super) struct Gemini {
+    pending: Option<JoinHandle<Vec<Quota>>>,
+    next: Option<Instant>,
+    rows: Vec<Quota>,
+}
+
+impl Gemini {
+    pub(super) fn poll(&mut self, enabled: bool, force: bool, now: i64) -> &[Quota] {
+        if !enabled {
+            self.rows.clear();
+            self.next = None;
+        }
+        if self.pending.as_ref().is_some_and(JoinHandle::is_finished) {
+            let result = self.pending.take().unwrap().join().unwrap_or_default();
+            if enabled && !result.is_empty() {
+                self.rows = result;
+            }
+        }
+        // One slow CLI call must not delay AI completion alerts or queue more queries.
+        if enabled
+            && self.pending.is_none()
+            && (force || self.next.is_none_or(|t| Instant::now() >= t))
+        {
+            self.next = Some(Instant::now() + Duration::from_secs(300));
+            self.pending = thread::Builder::new()
+                .name("qingdesk-gemini".into())
+                .spawn(|| {
+                    super::agy::query().map_or_else(Vec::new, |data| {
+                        gemini_rows(&data, Utc::now().timestamp_millis())
+                    })
+                })
+                .ok();
+        }
+        // Allow brief connection failures, but stop presenting an old CLI result as live.
+        self.rows
+            .retain(|q| q.current(now) && now - q.at < 15 * 60_000);
+        &self.rows
+    }
 }
 
 fn native_event(line: &[u8], now: i64, latest: &mut i64, rows: &mut Vec<Quota>) -> bool {
@@ -102,7 +186,7 @@ fn native_event(line: &[u8], now: i64, latest: &mut i64, rows: &mut Vec<Quota>) 
             minutes,
             used,
             at,
-            reset,
+            reset: Some(reset),
         };
         if q.valid(now) && q.current(now) && !candidate.iter().any(|other| other.minutes == minutes)
         {
@@ -358,8 +442,6 @@ fn merge(mut rows: Vec<Quota>, native: Vec<Quota>, now: i64) -> Vec<Quota> {
         rows.retain(|q| q.provider != "Codex");
         rows.extend(native);
     }
-    rows.sort_by_key(|q| (q.provider, q.minutes, !q.current(now), Reverse(q.at)));
-    rows.dedup_by_key(|q| (q.provider, q.minutes));
     rows
 }
 
@@ -398,7 +480,14 @@ impl Cache {
     }
 }
 
-pub(super) fn display(rows: &[Quota], now: i64) -> (Vec<String>, Vec<String>) {
+pub(super) fn display(
+    local_rows: &[Quota],
+    direct: &[Quota],
+    now: i64,
+) -> (Vec<String>, Vec<String>) {
+    let mut rows: Vec<_> = direct.iter().chain(local_rows).collect();
+    rows.sort_by_key(|q| (q.provider, q.minutes, !q.current(now), Reverse(q.at)));
+    rows.dedup_by_key(|q| (q.provider, q.minutes));
     let mut weekly = vec![];
     let mut details = vec![];
     for q in rows {
@@ -417,10 +506,14 @@ pub(super) fn display(rows: &[Quota], now: i64) -> (Vec<String>, Vec<String>) {
         if q.minutes == WEEK && matches!(q.provider, "Codex" | "Gemini") {
             weekly.push(summary.clone());
         }
-        let reset = local(q.reset)
-            .map(|d| d.format("%-m/%-d %H:%M").to_string())
-            .unwrap_or_default();
-        details.push(format!("{summary} · {reset} 重置"));
+        if let Some(reset) = q.reset.and_then(local) {
+            details.push(format!(
+                "{summary} · {} 重置",
+                reset.format("%-m/%-d %H:%M")
+            ));
+        } else {
+            details.push(summary);
+        }
     }
     (weekly, details)
 }
@@ -429,6 +522,97 @@ pub(super) fn display(rows: &[Quota], now: i64) -> (Vec<String>, Vec<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn gemini_cli_restores_missing_weekly_without_showing_short_or_third_party_windows() {
+        let now = iso_ms("2030-01-01T00:00:00Z");
+        let stamp = now / 1000;
+        let orca = orca_rows(
+            &json!({"series":{
+                "local|codex|default|weekly":{"windowMinutes":10080,"points":[[stamp-60,10,stamp+86400]]},
+                "local|antigravity|default|gemini-weekly":{"windowMinutes":10080,"points":[[stamp-90000,30,stamp+86400]]},
+                "local|antigravity|default|gemini-5h":{"windowMinutes":300,"points":[[stamp-90,15,stamp+7200]]}
+            }}),
+            now,
+        );
+        assert_eq!(display(&orca, &[], now).0, ["Codex 周 90%"]);
+        let data = json!({"status":"SUCCESS","command":{"data":{"groups":[
+            {"buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"2030-01-02T00:00:00Z"}]},
+            {"buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6258,"reset_time":"2030-01-02T08:00:00+08:00"},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.8134,"reset_time":"2030-01-01T02:00:00Z"}
+            ]}
+        ]}}});
+        let direct = gemini_rows(&data, now);
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0].reset, Some(now + DAY));
+        let (weekly, details) = display(&orca, &direct, now);
+        assert_eq!(weekly, ["Codex 周 90%", "Gemini 周 62.6%"]);
+        assert_eq!(details.len(), 3);
+        assert!(details.iter().any(|s| s.starts_with("Gemini 5h 81.3%")));
+        assert_eq!(display(&[], &direct, now).0, ["Gemini 周 62.6%"]);
+    }
+
+    #[test]
+    fn gemini_ignores_invalid_or_reset_buckets_and_never_invents_a_reset() {
+        let now = iso_ms("2030-01-01T00:00:00Z");
+        let mut data = json!({"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+            {"id":"gemini-5h","window":"5h","remaining_fraction":1},
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8},
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":1.1,"reset_time":"2030-01-02T00:00:00Z"},
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"2030-01-01T00:00:00Z"},
+            {"id":"gemini-weekly","window":"5h","remaining_fraction":0.8,"reset_time":"2030-01-02T00:00:00Z"},
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":1,"reset_time":"invalid"}
+        ]}]}}});
+        let rows = gemini_rows(&data, now);
+        let (weekly, details) = display(&[], &rows, now);
+        assert!(weekly.is_empty());
+        assert_eq!(details, ["Gemini 5h 100%"]);
+        data["status"] = json!("ERROR");
+        assert!(gemini_rows(&data, now).is_empty());
+    }
+
+    #[test]
+    fn gemini_refresh_does_not_block_or_duplicate_and_expires_to_local_data() {
+        let now = 1_900_000_000_000;
+        let sample = Quota {
+            provider: "Gemini",
+            minutes: WEEK,
+            used: 20.,
+            at: now,
+            reset: Some(now + DAY),
+        };
+        let local = [Quota {
+            at: now - 60_000,
+            used: 22.,
+            ..sample.clone()
+        }];
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut gemini = Gemini {
+            pending: Some(thread::spawn(move || {
+                receive
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_default()
+            })),
+            rows: vec![sample],
+            next: Some(Instant::now() + Duration::from_secs(300)),
+        };
+        let id = gemini.pending.as_ref().unwrap().thread().id();
+        assert_eq!(
+            display(&local, gemini.poll(true, true, now), now).0,
+            ["Gemini 周 80%"]
+        );
+        assert_eq!(gemini.pending.as_ref().unwrap().thread().id(), id);
+        send.send(vec![]).unwrap();
+        let stale = now + 15 * 60_000;
+        assert_eq!(
+            display(&local, gemini.poll(true, false, stale), stale).0,
+            ["Gemini 周 78%"]
+        );
+        assert!(gemini.poll(false, true, stale).is_empty());
+        assert!(gemini.next.is_none());
+    }
+
     #[test]
     fn only_changed_rollouts_are_rescanned_until_forced_or_expired() {
         let home = std::env::temp_dir().join(format!("qingdesk-usage-{}", std::process::id()));
@@ -447,9 +631,9 @@ mod tests {
         fs::write(&empty, "").unwrap();
         let mut cache = Cache::default();
         let first = cache.read(None, Some(&home), now, false);
-        assert_eq!(display(&first, now).0, ["Codex 周 75%"]);
+        assert_eq!(display(&first, &[], now).0, ["Codex 周 75%"]);
         let second = cache.read(None, Some(&home), now + 10_000, false);
-        assert_eq!(display(&second, now + 10_000).0, ["Codex 周 75%"]);
+        assert_eq!(display(&second, &[], now + 10_000).0, ["Codex 周 75%"]);
         assert_eq!(cache.0[&log].read_at, now);
         fs::write(&empty, "no sample").unwrap();
         cache.read(None, Some(&home), now + 20_000, false);
@@ -505,7 +689,7 @@ mod tests {
             &mut latest,
             &mut rows
         ));
-        assert_eq!(display(&rows, now).0, ["Codex 周 75%"]);
+        assert_eq!(display(&rows, &[], now).0, ["Codex 周 75%"]);
     }
     #[test]
     fn compact_only_shows_current_primary_weekly_windows() {
@@ -518,7 +702,7 @@ mod tests {
             "local|codex|other|weekly":{"windowMinutes":10080,"points":[[1899999999,7,1900020000]]}
         }});
         let rows = merge(orca_rows(&sample, now), vec![], now);
-        let (weekly, details) = display(&rows, now);
+        let (weekly, details) = display(&rows, &[], now);
         assert_eq!(weekly, ["Codex 周 96%"]);
         assert_eq!(details.len(), 4);
         assert!(details.iter().any(|s| s.starts_with("Gemini 5h 92%")));
@@ -540,7 +724,7 @@ mod tests {
             native_event(v.to_string().as_bytes(), now, &mut latest, &mut rows);
         }
         assert_eq!(rows.len(), 1);
-        assert_eq!(display(&rows, now).0, ["Codex 周 80%"]);
-        assert!(display(&rows, now + 3_600_000).0.is_empty());
+        assert_eq!(display(&rows, &[], now).0, ["Codex 周 80%"]);
+        assert!(display(&rows, &[], now + 3_600_000).0.is_empty());
     }
 }

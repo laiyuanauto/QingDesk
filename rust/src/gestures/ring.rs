@@ -5,8 +5,9 @@ use super::{
     hook, overlay, place, Ui,
 };
 use crate::{
+    bars::Tip,
     choose, dialogs,
-    paint::{Canvas, Icons},
+    paint::{Canvas, Icons, INK},
     warn,
 };
 use std::{
@@ -27,6 +28,8 @@ use windows::{
 
 const SIZE: i32 = 332;
 const MID: i32 = SIZE / 2;
+const OUTER: i32 = 158;
+const INNER: i32 = 65;
 fn center(i: usize) -> (i32, i32) {
     // Preserve GestureFlow's first slot just left of 12 o'clock.
     let angle = (-112.5 + 45. * i as f64).to_radians();
@@ -52,6 +55,8 @@ pub(super) struct Panel {
     scale: f64,
     hover: Option<usize>,
     pressed: Option<usize>,
+    tip: Option<Tip>,
+    work: RECT,
     icons: Icons,
     paths: Vec<String>,
     armed: Option<Instant>,
@@ -71,6 +76,7 @@ impl Panel {
         self.pending = None;
         self.pressed = None;
         self.hover = None;
+        self.tip = None;
         self.icons = Icons::default();
         self.paths.clear();
         unsafe {
@@ -87,25 +93,27 @@ impl Panel {
     fn active(&self) -> bool {
         self.armed.is_some_and(|time| Instant::now() >= time)
     }
-    fn render(&mut self, ring: &Ring) -> Result<(), String> {
+    fn draw(&mut self, ring: &Ring) -> Result<Canvas, String> {
         let c = Canvas::new(SIZE, SIZE, self.scale as f32)?;
-        c.rect(2, 2, SIZE - 4, SIZE - 4, MID - 2, 0x3809111e);
-        c.rect(8, 8, SIZE - 16, SIZE - 16, MID - 8, 0xe71a2231);
-        c.rect(9, 9, SIZE - 18, SIZE - 18, MID - 9, 0x404b5d73);
-        c.rect(10, 10, SIZE - 20, SIZE - 20, MID - 10, 0xe5192131);
+        c.annulus(MID, OUTER, OUTER + 3, 0x04223a56, 0x1b223a56);
+        c.annulus(MID, INNER, OUTER, 0xd8fffffc, 0xa6f3f6ff);
+        c.annulus(MID, OUTER - 1, OUTER, 0xfaffffff, 0x858d9fb6);
+        c.annulus(MID, INNER, INNER + 1, 0x75899bb2, 0xfaffffff);
         for (i, s) in ring.slots.iter().enumerate() {
             let (cx, cy) = center(i);
             let hover = self.hover == Some(i) || self.pressed == Some(i);
-            let r = if hover { 36 } else { 32 };
-            let border = if hover { 0xff61e4c9 } else { 0x504f607d };
-            c.rect(cx - r, cy - r, 2 * r, 2 * r, 19, border);
+            let r = if hover { 32 } else { 28 };
+            let border = if hover { 0xff7286ff } else { 0xb0ffffff };
+            let edge = if hover { 2 } else { 1 };
+            c.rect(cx - r - 1, cy - r + 1, 2 * r + 2, 2 * r + 3, 17, 0x14223756);
+            c.rect(cx - r, cy - r, 2 * r, 2 * r, 16, border);
             c.rect(
-                cx - r + 2,
-                cy - r + 2,
-                2 * r - 4,
-                2 * r - 4,
-                17,
-                if hover { 0xff33475a } else { 0xff273245 },
+                cx - r + edge,
+                cy - r + edge,
+                2 * (r - edge),
+                2 * (r - edge),
+                16 - edge,
+                if hover { 0xffeef2ff } else { 0xbef7f9ff },
             );
             if s.launch_target.is_empty() {
                 c.text(
@@ -115,10 +123,10 @@ impl Panel {
                     48,
                     "＋",
                     23,
-                    if hover { 0xff97f9d7 } else { 0xffbac7d6 },
+                    if hover { 0xff445dd2 } else { 0xff66768b },
                 );
             } else {
-                let side = if hover { 44 } else { 38 };
+                let side = if hover { 44 } else { 40 };
                 if !c.icon(
                     &mut self.icons,
                     &self.paths[i],
@@ -136,34 +144,51 @@ impl Panel {
                             40,
                             &s.name.chars().take(2).collect::<String>(),
                             15,
-                            0xfff1f7fb,
+                            INK,
                         )
                     }
                 }
             }
         }
-        let (title, caption) = if let Some(i) = self.hover {
-            let s = &ring.slots[i];
-            if self.pressed.is_some() && self.pressed != Some(i) {
-                ("交换槽位", "松开鼠标")
-            } else if s.launch_target.is_empty() {
-                ("添加快捷方式", "点击或拖入文件")
-            } else {
-                (s.name.as_str(), "单击打开 · 右键设置")
-            }
-        } else if ring.pin_ring {
-            ("已固定", "右键设置 · Esc 关闭")
-        } else {
-            ("快捷圆环", "拖动交换 · 右键设置")
+        Ok(c)
+    }
+
+    fn render(&mut self, ring: &Ring) -> Result<(), String> {
+        self.draw(ring)?
+            .show(self.hwnd, self.origin.0, self.origin.1)?;
+        let Some(index) = self.hover else {
+            self.tip = None;
+            return Ok(());
         };
-        let mut title = title.chars().take(9).collect::<String>();
-        if title.chars().count() == 9 {
-            title.pop();
-            title.push('…')
+        let slot = &ring.slots[index];
+        let name = if self.pressed.is_some_and(|i| i != index) {
+            "松开鼠标交换槽位"
+        } else if slot.launch_target.is_empty() {
+            "添加快捷方式"
+        } else {
+            &slot.name
+        };
+        let (left, top) = self.origin;
+        let side = (SIZE as f64 * self.scale).round() as i32;
+        let area = RECT {
+            left,
+            top,
+            right: left + side,
+            bottom: top + side,
+        };
+        let room = (36. * self.scale).ceil() as i32;
+        let below = area.top - self.work.top < room;
+        if below && self.work.bottom - area.bottom < room {
+            self.tip = None;
+            return Ok(());
         }
-        c.text(MID - 68, MID - 22, 136, 25, &title, 15, 0xfff0f5ff);
-        c.text(MID - 65, MID + 6, 130, 19, caption, 11, 0xff92b3cb);
-        c.show(self.hwnd, self.origin.0, self.origin.1)
+        if self.tip.is_none() {
+            self.tip = Tip::new(self.hwnd);
+        }
+        if let Some(tip) = &self.tip {
+            tip.show(name, area, MID, self.scale as f32, below);
+        }
+        Ok(())
     }
 }
 
@@ -210,6 +235,7 @@ impl Ui {
         };
         let side = (SIZE as f64 * scale).round() as i32;
         self.ring.scale = scale;
+        self.ring.work = work;
         self.ring.origin = place(work, center, side, side);
         self.ring.hover = None;
         self.ring.pressed = None;
@@ -546,6 +572,43 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ring_stays_milky_and_hollow_at_all_scales_and_on_hover() {
+        let _graphics = crate::paint::Graphics::init().unwrap();
+        let mut ring = Ring::default();
+        ring.normalize();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut panel = Panel {
+                scale,
+                ..Default::default()
+            };
+            for hover in [None, Some(0), Some(5)] {
+                panel.hover = hover;
+                let canvas = panel.draw(&ring).unwrap();
+                for (dx, dy) in [
+                    (0, 0),
+                    (0, 15),
+                    (-24, -10),
+                    (0, INNER - 2),
+                    (44, 44),
+                    (-44, -44),
+                ] {
+                    assert_eq!(canvas.pixel(MID + dx, MID + dy), 0);
+                    assert_eq!(hit(MID + dx, MID + dy), None);
+                }
+                assert_eq!(canvas.pixel(0, 0), 0);
+                let color = canvas.pixel(MID, MID - 112);
+                assert!(
+                    (150..230).contains(&(color >> 24)),
+                    "ring alpha {color:08x}"
+                );
+                for shift in [0, 8, 16] {
+                    assert!((color >> shift) & 255 > 230, "ring color {color:08x}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn slot_hit_testing_matches_legacy_order_and_dpi() {
         assert!(center(0).0 < MID && center(1).0 > MID);

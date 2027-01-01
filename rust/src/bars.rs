@@ -189,10 +189,10 @@ fn tip_text(name: &str, limit: i32) -> (String, i32) {
     (label, width.max(54).min(limit))
 }
 
-// Keep the normal 50-DIP hit area fixed. A separate layered popup is click-through.
-struct Tip(HWND);
+// A separate click-through popup keeps labels clear of the owner's hit area.
+pub(crate) struct Tip(HWND);
 impl Tip {
-    fn new(owner: HWND) -> Option<Self> {
+    pub(crate) fn new(owner: HWND) -> Option<Self> {
         unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -213,16 +213,21 @@ impl Tip {
         }
     }
 
-    fn show(&self, name: &str, dock: RECT, center: i32, scale: f32) {
+    pub(crate) fn show(&self, name: &str, anchor: RECT, center: i32, scale: f32, below: bool) {
         let px = |n: i32| (n as f32 * scale).round() as i32;
-        let limit = (((dock.right - dock.left) as f32 / scale) as i32).min(246);
+        let limit = (((anchor.right - anchor.left) as f32 / scale) as i32).min(246);
         let (label, width) = tip_text(name, limit);
-        let x = (dock.left + px(center - width / 2)).clamp(dock.left, dock.right - px(width));
+        let x = (anchor.left + px(center - width / 2)).clamp(anchor.left, anchor.right - px(width));
+        let y = if below {
+            anchor.bottom + px(8)
+        } else {
+            anchor.top - px(36)
+        };
         if let Ok(canvas) = Canvas::new(width, 28, scale) {
             canvas.rect(0, 0, width, 28, 9, 0x40ffffff);
             canvas.rect(1, 1, width - 2, 26, 8, 0xeb22252b);
             canvas.text(6, 0, width - 12, 28, &label, 12, 0xffffffff);
-            if canvas.show(self.0, x, dock.top - px(36)).is_ok() {
+            if canvas.show(self.0, x, y).is_ok() {
                 unsafe {
                     let _ = ShowWindow(self.0, SW_SHOWNOACTIVATE);
                 }
@@ -508,6 +513,7 @@ impl Dock {
                     },
                     center,
                     scale,
+                    false,
                 );
             }
         } else {

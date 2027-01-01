@@ -337,6 +337,53 @@ impl Canvas {
     fn px(&self, v: i32) -> i32 {
         (v as f32 * self.scale).round() as i32
     }
+    pub fn annulus(&self, center: i32, inner: i32, outer: i32, from: u32, to: u32) {
+        // Both ellipses share a path. The even-odd fill leaves the centre untouched.
+        unsafe {
+            let mut path = null_mut();
+            if gp::GdipCreatePath(gp::FillModeAlternate, &mut path) != gp::Ok {
+                return;
+            }
+            for radius in [outer, inner] {
+                let start = self.px(center - radius);
+                let size = self.px(center + radius) - start;
+                if gp::GdipAddPathEllipseI(path, start, start, size, size) != gp::Ok {
+                    gp::GdipDeletePath(path);
+                    return;
+                }
+            }
+            let point = |d| gp::Point {
+                X: self.px(center + d),
+                Y: self.px(center + d),
+            };
+            let mut brush = null_mut();
+            if gp::GdipCreateLineBrushI(
+                &point(-outer),
+                &point(outer),
+                from,
+                to,
+                gp::WrapModeTileFlipXY,
+                &mut brush,
+            ) == gp::Ok
+            {
+                gp::GdipFillPath(self.g, brush.cast(), path);
+                gp::GdipDeleteBrush(brush.cast());
+            }
+            gp::GdipDeletePath(path);
+        }
+    }
+    #[cfg(test)]
+    pub fn pixel(&self, x: i32, y: i32) -> u32 {
+        let mut color = 0;
+        unsafe {
+            gp::GdipFlush(self.g, gp::FlushIntentionSync);
+            assert_eq!(
+                gp::GdipBitmapGetPixel(self.bitmap, self.px(x), self.px(y), &mut color),
+                gp::Ok
+            );
+        }
+        color
+    }
     pub fn rect(&self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
         let (x, y, w, h, d) = (
             self.px(x),
